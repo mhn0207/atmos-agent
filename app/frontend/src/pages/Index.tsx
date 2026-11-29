@@ -10,6 +10,7 @@ import RunPanel, { useRunStats } from '@/components/atoms/RunPanel';
 import SettingsDialog from '@/components/atoms/SettingsDialog';
 import StreamView from '@/components/atoms/StreamView';
 import { db, getLlmSettings, uid } from '@/lib/db';
+import { settingsLabel } from '@/lib/llm';
 import { EXAMPLES, SAMPLE_PROMPTS } from '@/lib/examples';
 import { acquireProjectLock } from '@/lib/lock';
 import { createExampleProject, reconcileProject, restorePreviewToMain, sendIdeation } from '@/lib/orchestrator';
@@ -109,7 +110,7 @@ export default function Index() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [model, setModel] = useState('');
 
-  useEffect(() => { getLlmSettings().then((s) => setModel(s.provider === 'custom' ? `${s.custom.model} · 自定义` : `${s.builtinModel} · 内置`)); }, [settingsOpen]);
+  useEffect(() => { getLlmSettings().then((s) => setModel(settingsLabel(s))); }, [settingsOpen]);
 
   useEffect(() => {
     const last = localStorage.getItem(LAST_KEY);

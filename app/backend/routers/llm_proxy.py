@@ -18,7 +18,10 @@ from services.llm_proxy import (
     ProxyError,
     ScopeConfig,
     add_usage,
+    allowed_models,
     check_daily_quota,
+    default_model,
+    provider_status,
     check_minute_rate,
     client_key_from,
     get_usage,
@@ -91,8 +94,8 @@ async def proxy_status(request: Request):
     for name, scope in SCOPES.items():
         used_requests, used_tokens = await get_usage(scope, client_key)
         scopes[name] = {
-            "models": scope.models,
-            "default_model": scope.models[0],
+            "models": allowed_models(scope),
+            "default_model": default_model(scope),
             "max_tokens_cap": scope.max_tokens_cap,
             "per_minute": scope.per_minute,
             "daily_requests": scope.daily_requests,
@@ -103,5 +106,6 @@ async def proxy_status(request: Request):
     return {
         "first_token_timeout_s": FIRST_TOKEN_TIMEOUT_S,
         "total_timeout_s": TOTAL_TIMEOUT_S,
+        "provider": provider_status(),
         "scopes": scopes,
     }

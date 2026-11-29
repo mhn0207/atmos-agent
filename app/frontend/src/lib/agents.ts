@@ -90,7 +90,9 @@ const CAP = `\n\n## 平台能力清单（capabilities.json，产品与架构师�
 
 const PLAN_SHAPE = `{"title":"应用名","goal":"产品目标","users":"目标用户","flows":["核心流程步骤"],"scope":["首版必须功能，每条可验证"],"outOfScope":["首版不做"],"techSummary":"技术方案摘要（运行环境/数据存储/外部服务）","dependencies":["关键依赖，如 localStorage、zustand、平台模型代理"],"pendingVerification":["待验证项"],"roadmap":[{"version":"v2","goal":"..."}],"acceptanceApproach":"验收方式摘要","decisions":[{"question":"产品决策","choice":"选择","impact":"对范围与验收的影响"}],"autoDefaults":["自动采用的默认值"]}`;
 
-export function productIdeationPrompt(fast: boolean) {
+export const LOCAL_RELAY_APP_NOTE = '当前 Agent 使用本机中转站；生成应用的真实模型调用走云端 /app-chat，访问不到你本机的中转站，因此 AI 回复类功能默认采用“模拟回复”档。';
+
+export function productIdeationPrompt(fast: boolean, localRelay = false) {
   return `你是 Atoms Demo 的产品 Agent，用中文与用户多轮构思一个可在浏览器内生成并预览的 React 应用。
 按以下顺序工作：
 1. 从对话中提取目标用户、核心使用流程、必须功能、首版交付结果，并标出歧义。
@@ -103,6 +105,7 @@ export function productIdeationPrompt(fast: boolean) {
 - 模拟回复：本地规则回复 + localStorage 历史；验收=发送消息、展示回复、刷新后保留历史。
 - 真实模型：生成应用调用平台模型代理（/src/lib/atomsAi.ts 的 chat()，小模型、匿名额度，待验证）；凭证由平台服务端持有；接口失败时界面显示错误与重试；验收额外要求界面展示 request_id 与 model，证明回复来自真实请求。
 - 跨设备同步：需要用户身份与云端存储，V1 不支持，降级为导出/导入 JSON，并放入路线图。
+${localRelay ? `\n【本机中转站模式】${LOCAL_RELAY_APP_NOTE}涉及 AI 回复时，方案卡默认选择“模拟回复”档（写入 autoDefaults），并在 reply 中原样附上这句提示；“真实模型”档仅作为可选项说明。` : ''}
 ${fast ? '\n当前是【快速模式】：不要提问，直接采用能力清单默认值输出 ready=true 的完整 plan，并把所有自动决定写进 autoDefaults。' : ''}
 
 只输出一个 JSON 对象（不要其他文字）：

@@ -1,6 +1,6 @@
 import type { ZodType } from 'zod';
 import {
-  AcceptanceSchema, ArchSchema, IdeationSchema, acceptancePrompt, architectPrompt, engineerPrompt, engineerTask, fixTask,
+  AcceptanceSchema, ArchSchema, IdeationSchema, LOCAL_RELAY_APP_NOTE, acceptancePrompt, architectPrompt, engineerPrompt, engineerTask, fixTask,
   parseWith, productIdeationPrompt, protocolRetry, type ArchSpec, type Criterion, type PlanSpec,
 } from './agents';
 import { bridge } from './bridge';
@@ -11,7 +11,7 @@ import {
 import { REPLAYS, EXAMPLES } from './examples';
 import { ATOMS_AI_FILE } from './capabilities';
 import { GitWorkspace, appFiles, applyOps, type FileMap } from './gitws';
-import { LlmError, callWithRetry, type ChatMsg } from './llm';
+import { LlmError, callWithRetry, usesLocalRelay, type ChatMsg } from './llm';
 import { useUI } from './store';
 import type { PreviewTag } from './preview';
 
@@ -86,12 +86,12 @@ async function agentCall(ctx: CallCtx, messages: ChatMsg[], maxTokens: number, t
     });
     await db.calls.add({
       id: uid('c_'), runId: ctx.runId, projectId: ctx.projectId, stage: ctx.stage, agent: ctx.agent, model: r.model, provider: settings.provider,
-      upstreamModel: r.upstreamModel ?? null,
+      upstreamModel: r.upstreamModel ?? null, servedBy: r.provider ?? null,
       requestId: r.requestId, usage: r.usage, usageSource: r.usageSource, ttftMs: r.ttftMs, durationMs: r.durationMs, ok: true, createdAt: Date.now(),
     });
     await addEvent({
       projectId: ctx.projectId, runId: ctx.runId, type: 'call', agent: ctx.agent,
-      text: `${ctx.agent} 调用完成 · request ${r.requestId || '—'} · 请求模型 ${r.model} · 上游返回 ${r.upstreamModel || '未返回'} · usage ${r.usage?.total_tokens ?? '未知'} tok · TTFT ${r.ttftMs ?? '—'}ms · ${r.durationMs}ms`,
+      text: `${ctx.agent} 调用完成 · request ${r.requestId || '—'} · 提供方 ${providerLabel(r.provider)} · 请求模型 ${r.model} · 实际模型 ${r.upstreamModel || '未返回'} · usage ${r.usage?.total_tokens ?? '未知'} tok · TTFT ${r.ttftMs ?? '—'}ms · ${r.durationMs}ms`,
     });
     ensureActive(ctx.signal);
     return r.content;
@@ -166,7 +166,8 @@ export async function sendIdeation(projectId: string, text: string, fast = false
     .filter((m) => m.role === 'user' || (m.role === 'agent' && m.agent === 'product' && m.kind === 'text') || m.kind === 'summary' || m.kind === 'change_request')
     .slice(-16)
     .map<ChatMsg>((m) => (m.role === 'user' ? { role: 'user', content: m.content } : { role: 'assistant', content: m.raw || m.content }));
-  let system = productIdeationPrompt(fast || project.mode === 'fast');
+  const localRelay = usesLocalRelay(await getLlmSettings());
+  let system = productIdeationPrompt(fast || project.mode === 'fast', localRelay);
   if (delivered?.plan) system += `\n\n## 增量版本\n当前已交付 v${project.currentVersion}，方案如下：${JSON.stringify(delivered.plan)}\n用户的新需求在已有代码上增量实现：输出更新后的完整 plan（保留已交付功能，scope 追加新功能并在开头写明本版目标），roadmap 去掉已完成项。`;
   if (draft && draft.status === 'draft') system += `\n\n## 当前方案卡（修订 ${draft.revision}${draft.editedByUser ? '，用户手动编辑过，以此为准' : ''}）\n${JSON.stringify(draft.plan)}`;
 
@@ -176,6 +177,7 @@ export async function sendIdeation(projectId: string, text: string, fast = false
     const { data, raw } = await agentJson(ctx, IdeationSchema, [{ role: 'system', content: system }, ...history], 6000, 'ideation');
     await addMessage({ projectId, role: 'agent', agent: 'product', kind: 'text', content: data.reply, options: (data.options || []).filter((o) => o.label).map((o) => ({ label: o.label as string, impact: o.impact })), raw });
     if (data.ready && data.plan) {
+      if (localRelay) await addMessage({ projectId, role: 'system', kind: 'text', content: `提示：${LOCAL_RELAY_APP_NOTE}如需真实模型回复，可在方案卡中改选“真实模型”档（需平台内置 AI 可用）。` });
       const kind = project.currentVersion > 0 ? 'incremental' : 'initial';
       const userTexts = (await db.messages.where('projectId').equals(projectId).sortBy('createdAt')).filter((m) => m.role === 'user').slice(-3).map((m) => m.content);
       const next: Draft = {
@@ -199,10 +201,20 @@ export async function sendIdeation(projectId: string, text: string, fast = false
   }
 }
 
+export function providerLabel(p?: string | null) {
+  return p === 'relay' ? '中转站' : p === 'platform' ? '平台网关' : p === 'custom' ? '自定义接口' : '未知';
+}
+
+/** 统计/总结中的模型描述：提供方 + 请求模型 + 实际模型 */
+export function describeModel(c: { model: string; upstreamModel?: string | null; servedBy?: string | null }) {
+  const actual = c.upstreamModel && c.upstreamModel !== c.model ? ` → ${c.upstreamModel}` : '';
+  return `${providerLabel(c.servedBy)}：${c.model}${actual}`;
+}
+
 export function friendlyLlmError(e: LlmError) {
   switch (e.code) {
-    case 'quota': return `${e.message}（可在右上角「模型设置」改用自定义接口）`;
-    case 'rate_limit': return `请求过于频繁或上游限流${e.retryAfter ? `，约 ${e.retryAfter} 秒后可重试` : ''}：${e.message}`;
+    case 'quota': return `额度不足：${e.message}（不计入修复轮次；可稍后点「继续」，或在右上角「模型设置」改用自定义接口）`;
+    case 'rate_limit': return `请求过于频繁或免费层限流${e.retryAfter ? `，约 ${e.retryAfter} 秒后可重试` : ''}：${e.message}`;
     case 'auth': return `鉴权失败：${e.message}（内置模型出现此错误属于平台服务端凭证问题，不计入修复轮次，可稍后点「继续」；自定义接口请检查 API Key）`;
     case 'timeout': return `模型响应超时：${e.message}`;
     case 'network': return `网络不可用或接口不允许跨域：${e.message}`;
@@ -618,7 +630,7 @@ async function deliver(run: Run) {
     runId: run.id, version: `v${run.version}`, commitSha: sha, planRevision: run.planRevision, fixRounds: run.fixRound,
     records: latest.map(({ id, projectId, ...r }) => r),
     unverifiedOptional: latest.filter((r) => r.verdict === 'unverified' && !r.required).map((r) => r.criterionId),
-    calls: calls.map((c) => ({ stage: c.stage, agent: c.agent, model: c.model, upstreamModel: c.upstreamModel ?? null, requestId: c.requestId, usage: c.usage, ttftMs: c.ttftMs, durationMs: c.durationMs, ok: c.ok })),
+    calls: calls.map((c) => ({ stage: c.stage, agent: c.agent, provider: c.servedBy ?? null, model: c.model, upstreamModel: c.upstreamModel ?? null, requestId: c.requestId, usage: c.usage, ttftMs: c.ttftMs, durationMs: c.durationMs, ok: c.ok })),
   };
   const reportSha = await ws.commitSnapshot(run.branch, run.branch, { ...files, [`/.atoms/reports/${run.id}.json`]: JSON.stringify(report, null, 2) }, `chore(v${run.version}): 验收报告 [run:${run.id}]`);
   await ws.fastForwardMain(reportSha);
@@ -629,7 +641,7 @@ async function deliver(run: Run) {
   await patchRun(run.id, { status: 'delivered', stage: 'deliver', deliveredSha: reportSha, reportSha, endedAt: Date.now(), wallMs });
   const tokens = calls.reduce((s, c) => s + (c.usage?.total_tokens || 0), 0);
   const unknown = calls.some((c) => c.ok && c.provider !== 'replay' && !c.usage);
-  const models = [...new Set(calls.filter((c) => c.ok).map((c) => (c.upstreamModel && c.upstreamModel !== c.model ? `${c.model}（上游返回 ${c.upstreamModel}）` : c.model)))];
+  const models = [...new Set(calls.filter((c) => c.ok && c.provider !== 'replay').map(describeModel))];
   await addEvent({ projectId: run.projectId, runId: run.id, type: 'deliver', text: `main 快进到 ${short(reportSha)}，打 tag v${run.version}` });
   await addMessage({
     projectId: run.projectId, role: 'agent', agent: 'orchestrator', kind: 'summary', runId: run.id,

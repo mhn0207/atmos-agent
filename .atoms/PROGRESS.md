@@ -77,3 +77,12 @@ last_updated: 2026-11-29T12:58:34Z
 - 2026-11-29 Alex：网关仍返回 code=auth（claude-opus-4.6 与 /app-chat 各探测 1 次），S1/S3 复测阻塞；平台修复：runner 中止残留请求、click 等待按钮可用、未声明依赖提交前拦截并按 import 自动装白名单包、工程师/验收提示约束状态与 id 生成、凭证错误归为 auth 不计修复轮次；DSL 回归 4/4、P2 8/8、S2 全部通过，tsc/lint/build 通过。
 - 2026-11-29 Alex：T19 完成：GITHUB_TOKEN 已注入（fine-grained，push=true）；先 dry-run，再正式推送 main 到 mhn0207/atmos-agent（3021bfa..c7f6217，合并保留 LICENSE，无 force、无 tag）；全新克隆核对：222 个文件，含 README、app/frontend、app/backend、.wiki.md、app/start_app_v2.sh，没有 node_modules、dist、.env*，也没有 Token 字符串。
 - 2026-11-29 Alex：网关根因查明：FuncSea 状态 READY，AI Key 和 Base URL 都已注入；用同一 Key 直接请求上游（SDK 和 curl 各 1 次最小请求），均返回 403 code=insufficient_ai_balance，即 AI 余额耗尽，不是凭证失效。llm_proxy 已改为识别余额错误：返回 code=quota、提示充值，不做鉴权重试（py_compile 通过，/chat 实测返回 quota）。S1/S3 需要用户充值 Cloud & AI Wallet 后才能重跑；因 S1/S3 未通过，本轮未推送 GitHub。
+- 2026-11-29 Alex：新增 LLM_PROVIDER 开关；/status 显示 provider；前端显示提供方与实际模型；README 已改正「凭证错误」的旧说法。
+- 2026-11-29 Alex：接入中转站（relay）provider：
+  - 用 httpx 请求 Anthropic Messages SSE 接口；auto 模式下中转站优先，再到平台网关；LLM_PROVIDER 新增 relay。
+  - /status 显示 relay_configured（只显示是/否）；前端显示「中转站」。
+  - 离线单测（URL 拼接、消息转换、SSE 解析、错误分类）、py_compile、tsc、lint、build 都通过。
+  - shell 和后端进程里都读不到 RELAY_*，所以 S1/S3 没跑，也没推送；等用户配置 RELAY_* 并重启后端后再验证。
+- 2026-11-29 Alex：relay 新增 RELAY_PROTOCOL=openai|anthropic，默认 openai（走 {base}/chat/completions，带 include_usage，Bearer 鉴权）；anthropic 实现保留；RELAY_MODEL 不设默认值。前端自定义接口新增本机/内网地址检测，测试连接时提示混合内容、PNA/LNA 和 CORS 限制。离线单测、py_compile、tsc、lint、build 都通过。环境变量里没有 RELAY_*、ANTHROPIC_*、DEEPSEEK_*。用户的中转站是本机 127.0.0.1，云端连不上，所以 S1/S3 没跑，也没推送。
+- 2026-11-29 Alex：用户取消此前的第三方免费模型方案：相关 provider、Key 读取、模型白名单、错误分类和文案已全部删除。LLM_PROVIDER 只保留 auto|relay|platform，auto 顺序为 relay（配置齐全时）→ platform；/status 只保留 relay 字段。方案改为「中转站（用户自有，默认 OpenAI 协议）+ 平台内置 AI」；浏览器直连的自定义接口和本机地址诊断保留。没有连接本机，没跑 S1/S3，也没推送。
+- 2026-11-29 Alex：模型设置新增预设「本机中转站（OpenAI 协议）」（127.0.0.1:3065/v1 + cn-flash，Key 由用户填写，只存 IndexedDB），保存后所有 Agent 默认使用它，顶栏显示「本机中转站 · cn-flash」；测试连接失败时列出需要的 CORS 响应头；本机中转站模式下方案卡默认选「模拟回复」档并附提示。没有连接本机，没推送。

@@ -73,6 +73,8 @@ export interface CallRecord {
   model: string;
   provider: 'builtin' | 'custom' | 'replay';
   upstreamModel?: string | null;
+  /** 实际服务的提供方（relay / platform / custom），旧记录可能缺失 */
+  servedBy?: string | null;
   requestId: string;
   usage: Usage | null;
   usageSource: 'api' | 'unknown';

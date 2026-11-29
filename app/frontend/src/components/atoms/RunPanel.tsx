@@ -3,6 +3,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { Check, ChevronRight, FileCode2, Folder, Play, RotateCcw, Square, X } from 'lucide-react';
 import { db, STAGE_LABEL, STATUS_LABEL, type AcceptanceRecord, type Run, type Stage } from '@/lib/db';
 import { estimateCost } from '@/lib/llm';
+import { describeModel } from '@/lib/orchestrator';
 import {
   MAX_FIX_ROUNDS, cancelRun, confirmManual, isRunActive, latestRecords, previewCommit, resumeRun, short,
 } from '@/lib/orchestrator';
@@ -32,7 +33,7 @@ export function useRunStats(runId?: string) {
       const b = (byStage[c.stage] ||= { calls: 0, tokens: 0, ms: 0 });
       b.calls++; b.tokens += c.usage?.total_tokens || 0; b.ms += c.durationMs;
     }
-    const models = [...new Set(ok.map((c) => (c.upstreamModel && c.upstreamModel !== c.model ? `${c.model} → 上游 ${c.upstreamModel}` : c.model)))];
+    const models = [...new Set(ok.map(describeModel))];
     return { calls, models, tokens, missing, cost: ok.length ? cost : null, replay: calls.some((c) => c.provider === 'replay'), avgTtft: ttfts.length ? Math.round(ttfts.reduce((a, b) => a + b, 0) / ttfts.length) : null, byStage, modelMs: calls.reduce((s, c) => s + c.durationMs, 0) };
   }, [runId]);
 }

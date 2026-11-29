@@ -39,7 +39,7 @@
 | S2 故障与修复 | 通过（无头替身） | v1 的 AC-1..3 经 postMessage 回传通过；v2 修复链：BUILD → RUNTIME（todos.filtr）→ AC-5（数量 1）→ AC-5（数量 3），fixRound=3，状态 failed；`failed/v2/*` 分支与 main=v1 都能分别预览 |
 | DSL 回归（不调用模型） | 通过（无头替身） | 受控输入 + 模块级 sending 状态 + 挂起请求：T-1 发送、T-2 上条请求挂起后的新测试、T-3 刷新后保留并可继续发送全部通过；import 了 uuid 但 package.json 未声明，在提交前被拦截 |
 | S1 复测（第二轮修复后） | 阻塞：AI 余额不足 | 根因已查明：用后端同一份 AI Key 直接请求上游（openai SDK 和 curl 各 1 次最小请求），都返回 HTTP 403 `{"code":"insufficient_ai_balance","message":"AI balance is insufficient to finish the operation. Please go to the settings to top up."}`。凭证本身有效（FuncSea 状态 READY），只是余额用完；第一轮 S1 的 5 次调用成功，说明是中途耗尽。原先把 403 一律归为「凭证无效」，现已改为识别余额错误：返回 `code=quota` 并提示充值，也不再做无意义的鉴权重试。S1/S3 需要充值后重跑 |
-| S1 真实生成 | 部分通过 / 未完成 | 真实调用 claude-opus-4.6 共 5 次，usage 来自接口，合计 48,349 tokens，每次都有 request_id；第 0 轮缺少 `uuid` 依赖导致构建失败 → 第 1 轮修复后构建和运行通过，AC-1、AC-2 通过，AC-3/4/5 失败（发送按钮处于禁用状态）；第 2 轮修复时，平台 AI 网关对所有模型持续返回凭证错误，run 被中断（interrupted），未打 tag |
+| S1 真实生成 | 部分通过 / 未完成 | 真实调用 claude-opus-4.6 共 5 次，usage 来自接口，合计 48,349 tokens，每次都有 request_id；第 0 轮缺少 `uuid` 依赖导致构建失败 → 第 1 轮修复后构建和运行通过，AC-1、AC-2 通过，AC-3/4/5 失败（发送按钮处于禁用状态）；第 2 轮修复时，平台 AI 余额用完（上游 403 `insufficient_ai_balance`；当时被误报为「凭证错误」，现已更正），run 被中断（interrupted），未打 tag |
 | S1 生成应用调用 /app-chat | 未验证 | S1 没有交付，因此无法检查页面上的 request_id；服务端此前已用 curl 验证 /app-chat 流式返回正常 |
 | S3 增量开发 | 未验证 | 依赖 S1 交付，网关故障期间无法运行；v1→v2 diff 和新旧版本分别预览的代码路径，只在 S2 的 failed 分支预览中覆盖到 |
 | 真实 Sandpack 跨域 iframe | 待浏览器验证 | 沙箱中 codesandbox 依赖 CDN 返回 403，只能在用户浏览器里验证 |
@@ -47,7 +47,54 @@
 
 模型名说明：请求的是 `claude-opus-4.6`，上游实际返回 `claude-opus-5-5`（`deepseek-v4-flash` 实际返回 qwen 系列）。原因是平台 AI 网关会对模型别名做路由。运行卡「模型」行、时间线「调用完成」事件和交付总结都会同时显示请求模型和上游返回的模型名。
 
+## 模型提供方：中转站（用户自有，默认 OpenAI 协议）+ 平台内置 AI
+- 环境变量 `LLM_PROVIDER=auto|relay|platform`，默认 `auto`。
+  - `auto`：三项 RELAY_* 都已配置时，先用中转站，再用平台网关；中转站在首 token 之前返回鉴权、限流或额度错误时，自动切换到平台网关。没配置中转站时只用平台网关。
+  - `relay`、`platform`：只用指定的那一个提供方。
+
+### 中转站配置（服务端代理）
+- 在 Atoms Cloud > Keys 中配置以下几项。它们只存在于服务端环境变量里，不会写进代码，也不会发给前端或打进日志：
+  - `RELAY_API_KEY`：中转站的密钥。
+  - `RELAY_BASE_URL`：中转站地址，例如 `https://你的中转站域名/v1`。
+  - `RELAY_MODEL`：中转站上的模型名，没有默认值，例如 `cn-flash`。走中转站时，/chat 和 /app-chat 都会使用这个模型。
+  - `RELAY_PROTOCOL`：可选，`openai`（默认）或 `anthropic`。
+- `RELAY_PROTOCOL=openai`（OpenAI Chat Completions）：请求 `POST {BASE_URL}/chat/completions`，带 `stream=true` 和 `stream_options.include_usage`，用 `Authorization: Bearer` 鉴权；HTTP 错误码的分类规则与下面的 anthropic 模式相同。
+- `RELAY_PROTOCOL=anthropic`（Anthropic Messages）：请求 `{BASE_URL}/v1/messages`（地址本身以 `/v1` 结尾时不会重复拼接），同时带 `x-api-key` 和 `Authorization: Bearer` 两个请求头。
+- 注意：服务端代理运行在云端，访问不到你电脑上的 `127.0.0.1` 等本机地址。本机中转站请改用下面的「浏览器直连」。
+- anthropic 模式的请求固定带 `anthropic-version: 2023-06-01`、`stream=true` 和 `max_tokens`。OpenAI 格式里的 system 消息会合并成顶层的 `system` 字段，连续的同角色消息会合并成一条。
+- 流式事件的转换：
+  - `message_start` 提供实际模型名和 input_tokens。
+  - `text_delta` 转成正文，`thinking_delta` 转成推理摘要。
+  - `message_delta` 提供 output_tokens 和结束原因。
+  - `error` 事件会先归类，再返回给前端。
+- 错误分类：
+  - 401/403 → `auth`
+  - 429 → `rate_limit`
+  - 402，或错误信息里提到余额、额度 → `quota`
+  - 5xx 或 overloaded → `server`
+- 配置好以后，需要重启后端进程才会生效，生效后可以在 `/status` 里看到，`relay_protocol` 字段显示当前使用的协议。
+
+### 浏览器直连本机中转站（自定义模型接口）
+- 打开右上角「模型设置」，选择「自定义 OpenAI 兼容接口」，然后填写：
+  - Base URL：例如 `http://127.0.0.1:3065/v1`
+  - 模型名：例如 `cn-flash`
+  - API Key：只保存在当前浏览器的 IndexedDB 里，请求直接从浏览器发往中转站，不经过平台服务器。
+- 已知限制（「测试连接」会给出对应的诊断提示）：
+  1. 只有运行中转站的那台电脑上的浏览器能用。换设备、分享给别人，或者让云端后端去连，都访问不到。
+  2. 混合内容：从 https 页面请求 http 地址时，Chrome、Edge、Firefox 把 `127.0.0.1` 和 `localhost` 当作可信来源，一般会放行；Safari 可能会拦截。
+  3. 本地网络访问：Chrome 会弹出「允许访问本地网络设备」的权限提示（Local Network Access），需要点允许。旧版的 Private Network Access 机制还要求中转站在 OPTIONS 预检响应里返回 `Access-Control-Allow-Private-Network: true`。
+  4. CORS：中转站需要返回 `Access-Control-Allow-Origin`（当前页面的域名或 `*`），并允许 `Authorization` 和 `Content-Type` 请求头，以及 `GET`、`POST`、`OPTIONS` 方法。
+- 预设「本机中转站（OpenAI 协议）」：在「模型设置」顶部点击该预设，会自动填入 Base URL `http://127.0.0.1:3065/v1` 和模型 `cn-flash`，API Key 留空由你自己填写（只存本地 IndexedDB）。保存后所有 Agent 都改用它，顶栏显示「本机中转站 · cn-flash」。
+  - 「测试连接」失败时，会直接列出中转站需要返回的 CORS 响应头（Allow-Origin 为当前页面域名，Allow-Methods、Allow-Headers，以及 Access-Control-Allow-Private-Network: true）。
+  - 生成应用的真实模型调用走云端 /app-chat，访问不到本机中转站。所以在这个模式下，方案卡里 AI 回复类功能默认选「模拟回复」档，界面会附一句提示。
+- 平台没有实际连过用户本机的中转站，上面这些限制只是按浏览器规则推断出来的，需要用户在自己的浏览器里点「测试连接」确认。
+
+### 状态与展示
+- `/api/v1/llm/status` 的 `provider` 字段会显示当前生效的提供方、回退顺序、中转站协议，以及中转站三项配置是否已配置（只显示是/否）。
+- 运行卡「模型」行、时间线「调用完成」事件和交付总结，会显示「提供方：请求模型 → 实际模型」；接口没有返回 usage 时显示「未知」。生成应用的 `atomsAi.chat()` 返回的结果里也包含实际的 `provider` 和 `model`。
+
 ## 已知限制
+- 平台 AI 免费额度（$1）已用完。可以配置中转站（RELAY_*）、在「模型设置」中改用浏览器直连的自定义接口，或者给 Cloud & AI Wallet 充值。中转站目前还没有经过真实请求验证。
 - 内置模型可能限流，或当日额度用完；此时界面会提示等待时间，也可以在「模型设置」中改用自定义接口（需要支持 CORS）。
 - 验收 runner 在每条测试开始前、以及 reload 步骤中，会中止生成应用进行中的 fetch 请求；click 步骤最多等待 3 秒让按钮变为可用。依赖真实模型回复的标准默认标为人工项。
 - 平台网关凭证错误以 `auth` 类型返回，AI 余额不足（`insufficient_ai_balance`）以 `quota` 类型返回；两种情况下 run 都会被标为 interrupted，不计入修复轮次，界面会分别提示「检查凭证」或「充值后点继续，或改用自定义接口」。

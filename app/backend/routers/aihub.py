@@ -167,8 +167,6 @@ async def generate_image(
     If `image` is provided, the endpoint uses the OpenAI-compatible `images/edits` API to edit the input image.
 
     Available models:
-    - gemini-2.5-flash-image: visual creativity and editing, marketing asset generation, partial image editing
-    - gemini-3-pro-image: higher quality image generation/editing
     - gpt-image-2: best quality image generation/editing
 
     Parameters:

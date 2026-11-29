@@ -26,10 +26,38 @@ export interface CallResult {
   finishReason?: string | null;
   /** 上游服务实际返回的模型名（可能与请求的模型别名不同） */
   upstreamModel?: string | null;
+  /** 实际服务本次请求的提供方：relay（中转站）/ platform（平台网关）/ custom */
+  provider?: string | null;
 }
 
 export interface CustomProvider { baseUrl: string; apiKey: string; model: string }
-export interface LlmSettings { provider: 'builtin' | 'custom'; builtinModel: string; custom: CustomProvider }
+export interface LlmSettings { provider: 'builtin' | 'custom'; builtinModel: string; custom: CustomProvider; preset?: 'local-relay' | null }
+
+/** 本机中转站预设（OpenAI Chat Completions 协议）；API Key 由用户在界面填写，只存本地 IndexedDB */
+export const LOCAL_RELAY_PRESET = { name: '本机中转站（OpenAI 协议）', short: '本机中转站', baseUrl: 'http://127.0.0.1:3065/v1', model: 'cn-flash' } as const;
+
+/** 是否正在使用本机/内网中转站（预设或自填本机地址） */
+export function usesLocalRelay(s: LlmSettings): boolean {
+  return s.provider === 'custom' && (s.preset === 'local-relay' || isLocalEndpoint(s.custom.baseUrl));
+}
+
+/** 界面显示的当前模型来源 */
+export function settingsLabel(s: LlmSettings): string {
+  if (s.provider !== 'custom') return `平台内置 AI · ${s.builtinModel}`;
+  if (s.preset === 'local-relay') return `${LOCAL_RELAY_PRESET.short} · ${s.custom.model}`;
+  return `自定义接口 · ${s.custom.model}`;
+}
+
+/** 中转站需返回的 CORS 响应头（直接给用户照抄） */
+export function corsHeadersHint(): string {
+  const origin = typeof location !== 'undefined' ? location.origin : '*';
+  return [
+    `Access-Control-Allow-Origin: ${origin}`,
+    'Access-Control-Allow-Methods: GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers: Authorization, Content-Type',
+    'Access-Control-Allow-Private-Network: true',
+  ].join('\n');
+}
 
 export interface StreamHandlers {
   onDelta?: (text: string) => void;
@@ -103,12 +131,39 @@ async function callBuiltin(messages: ChatMsg[], model: string, maxTokens: number
       out.content += ev.content; h.onDelta?.(ev.content);
     } else if (ev.type === 'reasoning') { out.reasoning += ev.content; h.onReasoning?.(ev.content); }
     else if (ev.type === 'usage') { out.usage = ev.usage; out.usageSource = 'api'; }
-    else if (ev.type === 'error') throw new LlmError(ev.code || 'server', ev.message);
-    else if (ev.type === 'done') { out.finishReason = ev.finish_reason; out.upstreamModel = ev.upstream_model || null; }
+    else if (ev.type === 'error') throw new LlmError(ev.code || 'server', ev.message, ev.retry_after || undefined);
+    else if (ev.type === 'done') {
+      out.finishReason = ev.finish_reason;
+      out.provider = ev.provider || null;
+      out.upstreamModel = ev.upstream_model || ev.model || null;
+    }
   }
   out.durationMs = Math.round(performance.now() - started);
   if (!out.content) throw new LlmError('server', '模型返回空内容');
   return out;
+}
+
+/** 判断 Base URL 是否指向本机或内网（127.0.0.1 / localhost / 私有网段） */
+export function isLocalEndpoint(base: string): boolean {
+  try {
+    const h = new URL(base).hostname.replace(/^\[|\]$/g, '');
+    return h === 'localhost' || h.endsWith('.localhost') || h === '::1' || /^127\./.test(h)
+      || /^10\./.test(h) || /^192\.168\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h);
+  } catch { return false; }
+}
+
+/** 浏览器直连本机 / 内网中转站的已知限制说明 */
+export function localEndpointNotes(base: string): string[] {
+  if (!isLocalEndpoint(base)) return [];
+  const notes: string[] = [];
+  const pageHttps = typeof location !== 'undefined' && location.protocol === 'https:';
+  if (pageHttps && base.startsWith('http://')) {
+    notes.push('混合内容：当前页面是 https，目标是 http。Chrome/Edge/Firefox 把 127.0.0.1 和 localhost 视为可信来源，一般会放行；Safari 可能拦截。若被拦截，可让中转站提供 https，或改用平台内置代理。');
+  }
+  notes.push('本地网络访问：公网页面访问本机或内网地址时，Chrome 会先弹出「允许访问本地网络设备」的权限提示（新版 Local Network Access），请选择允许。旧版 Private Network Access 要求中转站对 OPTIONS 预检返回 Access-Control-Allow-Private-Network: true。');
+  notes.push('CORS：中转站需对 OPTIONS 预检和实际请求返回 Access-Control-Allow-Origin（当前页面域名或 *）、Access-Control-Allow-Headers: Authorization, Content-Type，以及 Access-Control-Allow-Methods: GET, POST, OPTIONS。');
+  notes.push('只有运行中转站的那台电脑上的浏览器能访问 127.0.0.1；换设备、发给别人或云端后端都访问不到。');
+  return notes;
 }
 
 async function callCustom(messages: ChatMsg[], p: CustomProvider, maxTokens: number, h: StreamHandlers): Promise<CallResult> {
@@ -124,7 +179,8 @@ async function callCustom(messages: ChatMsg[], p: CustomProvider, maxTokens: num
     });
   } catch (e) {
     if ((e as Error).name === 'AbortError') throw new LlmError('aborted', '已取消');
-    throw new LlmError('network', `请求失败（可能是网络或 CORS 不允许）：${(e as Error).message}`);
+    const local = isLocalEndpoint(p.baseUrl) ? `本机/内网地址：请确认中转站正在运行、已允许本地网络访问，并对 OPTIONS 预检和实际请求返回以下响应头：\n${corsHeadersHint()}` : '';
+    throw new LlmError('network', `请求失败（可能是网络或 CORS 不允许）：${(e as Error).message}${local ? '；' + local : ''}`);
   }
   if (!res.ok) {
     const text = await res.text().catch(() => '');
@@ -137,6 +193,7 @@ async function callCustom(messages: ChatMsg[], p: CustomProvider, maxTokens: num
     try { ev = JSON.parse(data); } catch { continue; }
     if (ev.id && !out.requestId) out.requestId = ev.id;
     if (ev.model) out.upstreamModel = ev.model;
+    out.provider = 'custom';
     if (ev.usage) { out.usage = ev.usage; out.usageSource = 'api'; }
     const d = ev.choices?.[0]?.delta;
     if (!d) continue;
@@ -191,12 +248,21 @@ export async function testCustomConnection(p: CustomProvider): Promise<{ step: s
   const base = p.baseUrl.replace(/\/+$/, '');
   try { new URL(base); steps.push({ step: 'Base URL 格式', ok: true, detail: base }); }
   catch { steps.push({ step: 'Base URL 格式', ok: false, detail: '不是合法 URL' }); return steps; }
+  const local = isLocalEndpoint(base);
+  if (local) {
+    const notes = localEndpointNotes(base);
+    notes.forEach((n, i) => steps.push({ step: `本机中转站须知 ${i + 1}`, ok: true, detail: n }));
+  }
   let modelsRes: Response | null = null;
   try {
     modelsRes = await fetch(base + '/models', { headers: { Authorization: `Bearer ${p.apiKey}` } });
     steps.push({ step: '网络 / CORS 预检', ok: true, detail: `可访问（HTTP ${modelsRes.status}）` });
   } catch (e) {
-    steps.push({ step: '网络 / CORS 预检', ok: false, detail: `浏览器无法访问：DNS/网络失败，或服务未返回 Access-Control-Allow-Origin 并允许 Authorization 头。${(e as Error).message}` });
+    const hint = local
+      ? '浏览器无法访问本机中转站。可能原因：① 中转站未运行或端口不对；② 未返回 CORS 头（Access-Control-Allow-Origin，并允许 Authorization 头）；③ 本地网络访问被拦截（Chrome 权限提示被拒绝，或预检缺少 Access-Control-Allow-Private-Network: true）；④ 混合内容被浏览器拦截（Safari 常见）。可在浏览器开发者工具 Console/Network 中查看具体原因。'
+      : '浏览器无法访问：DNS/网络失败，或服务未返回 Access-Control-Allow-Origin 并允许 Authorization 头。';
+    steps.push({ step: '网络 / CORS 预检', ok: false, detail: `${hint}${(e as Error).message}` });
+    steps.push({ step: '中转站需返回的 CORS 响应头', ok: false, detail: `\n${corsHeadersHint()}` });
     return steps;
   }
   if (modelsRes.status === 401 || modelsRes.status === 403) { steps.push({ step: '鉴权', ok: false, detail: 'API Key 无效（401/403）' }); return steps; }

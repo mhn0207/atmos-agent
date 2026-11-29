@@ -66,9 +66,6 @@ VOICE_MAP: dict[tuple[str, str], str] = {
     # qwen3-tts-flash
     ("qwen3-tts-flash", "male"): "Ethan",
     ("qwen3-tts-flash", "female"): "Cherry",
-    # gemini-2.5-pro-preview-tts
-    ("gemini-2.5-pro-preview-tts", "male"): "Puck",
-    ("gemini-2.5-pro-preview-tts", "female"): "Zephyr",
     # eleven
     ("eleven_v3", "male"): "echo",
     ("eleven_v3", "female"): "alloy",

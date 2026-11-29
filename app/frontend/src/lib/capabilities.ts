@@ -59,9 +59,10 @@ export const CAPABILITIES = {
 export const CAPABILITIES_JSON = JSON.stringify(CAPABILITIES, null, 2);
 
 export const ATOMS_AI_FILE = `// 平台提供的生成应用模型代理客户端（只读，由 Atoms Demo 注入）。
-// 调用受限路由 /api/v1/llm/app-chat：模型白名单 deepseek-v4-flash，匿名每日额度。
+// 调用受限路由 /api/v1/llm/app-chat：小模型白名单（中转站或平台网关，由服务端决定），匿名每日额度。
+// model 为实际服务的模型名，provider 为实际提供方（relay / platform）。
 export interface AiMessage { role: 'system' | 'user' | 'assistant'; content: string }
-export interface AiResult { content: string; requestId: string; model: string; usage: Record<string, number> | null }
+export interface AiResult { content: string; requestId: string; model: string; provider: string; usage: Record<string, number> | null }
 
 export async function chat(messages: AiMessage[], onDelta?: (t: string) => void): Promise<AiResult> {
   const endpoint = (window as any).__ATOMS_LLM_ENDPOINT__;
@@ -79,7 +80,7 @@ export async function chat(messages: AiMessage[], onDelta?: (t: string) => void)
   const reader = res.body!.getReader();
   const dec = new TextDecoder();
   let buf = '';
-  const out: AiResult = { content: '', requestId: '', model: '', usage: null };
+  const out: AiResult = { content: '', requestId: '', model: '', provider: '', usage: null };
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -92,6 +93,7 @@ export async function chat(messages: AiMessage[], onDelta?: (t: string) => void)
       if (ev.type === 'meta') { out.requestId = ev.request_id; out.model = ev.model; }
       if (ev.type === 'delta') { out.content += ev.content; onDelta?.(ev.content); }
       if (ev.type === 'usage') out.usage = ev.usage;
+      if (ev.type === 'done') { if (ev.model) out.model = ev.model; out.provider = ev.provider || ''; }
       if (ev.type === 'error') throw new Error(ev.message);
     }
   }

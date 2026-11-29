@@ -1,5 +1,6 @@
 import { DEPENDENCY_WHITELIST } from './capabilities';
 import { appFiles, type FileMap } from './gitws';
+import { previewStorageSource, type PreviewStorage } from './preview-storage';
 import { SELECTION_RUNNER_SOURCE } from './selection-runner';
 import { instrumentSelection } from './visual-edit';
 
@@ -24,11 +25,12 @@ export interface PreviewTag { runId: string; sha: string; sessionId: string }
  * - 收到 run-tests 后逐条执行 DSL；reload 通过「卸载并重新挂载 App」模拟刷新（localStorage 保留）
  * 所有回传消息都带 runId + sha + sessionId，宿主据此丢弃过期事件。
  */
-export const RUNNER_SOURCE = (tag: PreviewTag, llmEndpoint: string) => `
+const RUNNER_SOURCE = (tag: PreviewTag, llmEndpoint: string, storage: PreviewStorage) => `
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 
 const TAG = ${JSON.stringify(tag)};
+${previewStorageSource(storage)}
 (window as any).__ATOMS_LLM_ENDPOINT__ = ${JSON.stringify(llmEndpoint)};
 const errors: string[] = [];
 const post = (kind: string, data: any) => {
@@ -191,13 +193,15 @@ export function appDependencies(app: FileMap) {
 }
 
 /** 把仓库快照转换为 Sandpack 文件；用平台入口挂载 App，不改动生成代码 */
-export function toSandpack(files: FileMap, tag: PreviewTag, llmEndpoint: string, selectable = false) {
+export function toSandpack(files: FileMap, tag: PreviewTag, llmEndpoint: string,
+  { selectable = false, storage = 'memory' }: { selectable?: boolean; storage?: PreviewStorage } = {},
+) {
   const app = appFiles(files);
   const sp: Record<string, string> = {};
   for (const [p, c] of Object.entries(app)) if (p !== '/package.json' && p !== '/index.html') sp[p] = c;
   const dependencies = appDependencies(app);
   const selectionSites = selectable ? instrumentSelection(app, sp) : null;
-  sp['/__atoms__/runner.tsx'] = RUNNER_SOURCE(tag, llmEndpoint) + (selectionSites?.size ? SELECTION_RUNNER_SOURCE : '');
+  sp['/__atoms__/runner.tsx'] = RUNNER_SOURCE(tag, llmEndpoint, storage) + (selectionSites?.size ? SELECTION_RUNNER_SOURCE : '');
   const css = app['/src/styles.css'] ? `import '../src/styles.css';\n` : '';
   sp['/__atoms__/entry.tsx'] = `import { installRunner } from './runner';\n${css}import App from '../src/App';\ninstallRunner(App);\n`;
   sp['/public/index.html'] = '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" /><title>Atoms App</title></head><body><div id="root"></div></body></html>';

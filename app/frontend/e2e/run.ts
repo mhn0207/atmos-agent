@@ -47,8 +47,10 @@ const { exportAppZip } = await import('../src/lib/export-app');
 interface Mounted { buildError?: string; runtime: Promise<any>; win?: any; appChat: any[] }
 let current: JSDOM | null = null;
 
-async function mountPreview(files: Record<string, string>, tag: { runId: string; sha: string; sessionId: string }, forward: boolean, selectable = false): Promise<Mounted> {
-  const sp = toSandpack(files, tag, ORIGIN + '/api/v1/llm/app-chat', selectable);
+async function mountPreview(files: Record<string, string>, tag: { runId: string; sha: string; sessionId: string }, forward: boolean,
+  options?: Parameters<typeof toSandpack>[3],
+): Promise<Mounted> {
+  const sp = toSandpack(files, tag, ORIGIN + '/api/v1/llm/app-chat', options);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'atoms-pv-'));
   for (const [p, c] of Object.entries(sp.files)) {
     const f = path.join(dir, p);
@@ -74,6 +76,10 @@ async function mountPreview(files: Record<string, string>, tag: { runId: string;
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: ORIGIN + '/', runScripts: 'dangerously', pretendToBeVisual: true, virtualConsole: quiet });
   current = dom;
   const w = dom.window as any;
+  // Sandpack sessions from the same origin can share the browser's backing storage.
+  for (const name of ['localStorage', 'sessionStorage'] as const) {
+    Object.defineProperty(w, name, { configurable: true, value: host.window[name] });
+  }
   w.fetch = (u: any, init?: any) => {
     // jsdom 的 AbortSignal 不是 Node 原生实例：转换为原生信号，保证 runner 的中止生效
     let nodeInit = init;
@@ -198,18 +204,24 @@ async function s2() {
   say('== S2：内置示例 v1 → 故障复现 v2（录制回放驱动真实编排器）==');
   const out: any[] = [];
   const pid = await orch.createExampleProject('todo');
+  useUI.getState().setProject(pid);
   await orch.confirmDraft(pid);
   const r1 = await waitRun(pid, terminal, 120000, 1);
   const rec1 = await recordsOf(r1.id);
   summarizeRecords(rec1).forEach(say);
   out.push(check('v1 交付并打 tag', r1.status === 'delivered', `run ${r1.id} ${r1.status}，main=${short(r1.deliveredSha)}`));
   out.push(check('跨窗口 DOM 断言回传', rec1.filter((r) => r.method === 'auto_dom' && r.verdict === 'pass').length === 3, `AC-1..AC-3 均通过（经 postMessage 回传）`));
-  await orch.startExampleFollowUp(pid);
+  const ws = new GitWorkspace(pid);
+  const storage = { projectId: pid };
+  const v1Tag = useUI.getState().preview!.tag;
+  const currentV1 = await mountPreview(await ws.readTree('v1'), v1Tag, false, { storage });
+  await currentV1.runtime;
+  currentV1.win.localStorage.setItem('atoms-todos', JSON.stringify([{ id: 'demo-note', text: '保留我的待办', done: false }]));
+  await orch.startExampleFollowUp(pid, 'todo-v2-fault');
   await orch.confirmDraft(pid);
   const r2 = await waitRun(pid, terminal, 240000, 2);
   const rec2 = await recordsOf(r2.id);
   summarizeRecords(rec2).forEach(say);
-  const ws = new GitWorkspace(pid);
   const branches = await ws.listBranches();
   const mainSha = await ws.resolve('main');
   const v1Sha = await ws.resolve('v1');
@@ -225,6 +237,25 @@ async function s2() {
   out.push(check('failed 分支与 v1 分别预览', !pf.buildError && !pv.buildError && rtv?.errors.length === 0 && rtv.rootNonEmpty && !!rtf, `failed：构建通过、errors=${rtf?.errors.length}（预期可预览，功能有缺陷）；v1：errors=${rtv?.errors.length}，#root「${rtv?.textSample.slice(0, 20)}」`));
   const commits = await ws.log(r2.failedBranch!, 10);
   say(`  failed 分支提交：${commits.map((c) => `${short(c.oid)} ${c.commit.message.trim()}`).join(' | ')}`);
+
+  await orch.startExampleFollowUp(pid, 'todo-v2');
+  const retryId = await orch.confirmDraft(pid);
+  const retried = await waitRun(pid, terminal, 120000, 2);
+  const retryRecords = await recordsOf(retried.id);
+  const replayCalls = await db.calls.where('runId').equals(retried.id).toArray();
+  out.push(check('失败后可走无 Key 的成功增量', retryId === retried.id && retried.id !== r2.id && retried.status === 'delivered'
+    && retryRecords.filter((r) => r.regression && r.verdict === 'pass').length === 3
+    && retryRecords.some((r) => r.criterionId === 'AC-5' && r.verdict === 'pass')
+    && replayCalls.length === 3 && replayCalls.every((call) => call.provider === 'replay'),
+  `成功验收 ${retryRecords.filter((r) => r.verdict === 'pass').map((r) => r.criterionId).join(',')}`));
+  out.push(check('成功增量保留 v1 和失败分支，v2 成为 main', await ws.resolve('v1') === v1Sha
+    && await ws.resolve('main') === await ws.resolve('v2') && (await ws.listBranches()).includes(r2.failedBranch!),
+  `v1=${short(v1Sha)}，v2=${short(retried.deliveredSha)}，失败分支=${r2.failedBranch}`));
+  const currentV2 = await mountPreview(await ws.readTree('v2'), useUI.getState().preview!.tag, false, { storage });
+  const currentRuntime = await currentV2.runtime;
+  out.push(check('共享来源的候选验收与历史预览不覆盖已交付数据', currentRuntime?.textSample.includes('保留我的待办')
+    && !currentRuntime.textSample.includes('交房租') && !rtv?.textSample.includes('保留我的待办'),
+  currentRuntime?.textSample || '未收到运行时回传'));
   results.s2 = out;
   return pid;
 }
@@ -439,7 +470,7 @@ async function v3() {
   const appPath = '/src/App.tsx';
   const base = await ws.readTree('v1');
   const { tag } = useUI.getState().preview!;
-  const { win } = await mountPreview(base, tag, false, true);
+  const { win } = await mountPreview(base, tag, false, { selectable: true });
   await sleep(250);
   const heading = win.document.querySelector('h1');
   const add = win.document.querySelector('[data-testid="add-btn"]');
@@ -506,7 +537,7 @@ async function v3() {
     `main=${short(v2.deliveredSha)}`));
 
     const nextTag = useUI.getState().preview!.tag;
-    const sites = toSandpack(main, nextTag, ORIGIN + '/api/v1/llm/app-chat', true).selectionSites;
+    const sites = toSandpack(main, nextTag, ORIGIN + '/api/v1/llm/app-chat', { selectable: true }).selectionSites;
     const nextId = [...sites!.values()].find((site) => site.tag === 'h1')!.id;
     const failId = await orch.submitVisualEdit(pid, nextTag, nextId, '改成「候选标题」');
     const failed = await waitRun(pid, terminal, 120000, 3);

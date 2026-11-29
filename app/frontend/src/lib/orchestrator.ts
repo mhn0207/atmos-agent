@@ -241,7 +241,7 @@ export function friendlyLlmError(e: LlmError) {
 
 export async function saveDraftEdit(projectId: string, plan: PlanSpec) {
   const d = await db.drafts.get(projectId);
-  if (!d) return;
+  if (!d || d.status !== 'draft' || d.replay) return;
   const revision = d.revision + 1;
   await db.drafts.put({ ...d, plan, revision, editedByUser: true, updatedAt: Date.now() });
   await addMessage({ projectId, role: 'system', kind: 'text', content: `你编辑了方案卡，已保存为修订 ${revision}。执行时将读取此修订。` });
@@ -267,7 +267,7 @@ export async function confirmDraft(projectId: string) {
 export async function createExampleProject(exampleId: string) {
   const ex = EXAMPLES.find((e) => e.id === exampleId)!;
   const id = uid('p_');
-  await db.projects.add({ id, name: ex.plan.title, createdAt: Date.now(), updatedAt: Date.now(), currentVersion: 0, mode: 'ideation', example: ex.id });
+  await db.projects.add({ id, name: ex.plan.title, createdAt: Date.now(), updatedAt: Date.now(), currentVersion: 0, mode: 'ideation', example: ex.id, scopedPreviewStorage: true });
   await addMessage({ projectId: id, role: 'user', content: ex.prompt });
   await addMessage({ projectId: id, role: 'agent', agent: 'product', kind: 'text', content: ex.reply });
   await db.drafts.put({ projectId: id, revision: 1, plan: ex.plan, status: 'draft', kind: 'initial', runGoal: ex.prompt, baseVersion: 0, editedByUser: false, replay: ex.replay, updatedAt: Date.now() });
@@ -275,16 +275,23 @@ export async function createExampleProject(exampleId: string) {
   return id;
 }
 
-export async function startExampleFollowUp(projectId: string) {
-  const project = await db.projects.get(projectId);
-  const ex = EXAMPLES.find((e) => e.id === project?.example);
-  if (!project || !ex?.followUp) return;
-  const d = await db.drafts.get(projectId);
-  await addMessage({ projectId, role: 'user', content: ex.followUp.goal });
-  await addMessage({ projectId, role: 'agent', agent: 'product', kind: 'text', content: `这是在 v${project.currentVersion} 上的增量版本。原有 AC-1~AC-3 作为回归标准一起验收，新增 AC-5 验证筛选。（${ex.followUp.desc}）` });
-  const revision = (d?.revision || 0) + 1;
-  await db.drafts.put({ projectId, revision, plan: ex.followUp.plan, status: 'draft', kind: 'incremental', runGoal: ex.followUp.goal, baseVersion: project.currentVersion, editedByUser: false, replay: ex.followUp.replay, updatedAt: Date.now() });
-  await addMessage({ projectId, role: 'agent', agent: 'product', kind: 'plan', content: `方案卡 · 修订 ${revision}`, revision });
+export async function startExampleFollowUp(projectId: string, replay: string) {
+  return withWorkspaceWrite(async () => {
+    const ui = useUI.getState();
+    if (!ui.writable || ui.ideating || ui.projectId !== projectId) return;
+    const project = await db.projects.get(projectId);
+    const followUp = EXAMPLES.find((example) => example.id === project?.example)?.followUps?.find((item) => item.replay === replay);
+    const draft = await db.drafts.get(projectId);
+    if (project?.currentVersion !== 1 || !followUp || draft?.status !== 'confirmed') return;
+
+    const ws = new GitWorkspace(projectId);
+    if (await ws.resolve('main') !== await ws.resolve('v1')) return;
+    const revision = draft.revision + 1;
+    await addMessage({ projectId, role: 'user', content: followUp.goal });
+    await addMessage({ projectId, role: 'agent', agent: 'product', kind: 'text', content: `这次在 v1 上增加筛选。AC-1～AC-3 检查旧功能，AC-5 验证筛选。${followUp.desc}` });
+    await db.drafts.put({ projectId, revision, plan: followUp.plan, status: 'draft', kind: 'incremental', runGoal: followUp.goal, baseVersion: 1, editedByUser: false, replay: followUp.replay, updatedAt: Date.now() });
+    await addMessage({ projectId, role: 'agent', agent: 'product', kind: 'plan', content: `方案卡 · 修订 ${revision}`, revision });
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -406,13 +413,19 @@ export async function restorePreviewToMain(projectId: string) {
   const sha = await ws.resolve('main');
   const files = await ws.readTree(sha);
   const tags = (await ws.tagMap())[sha] || [];
-  showMainPreview(projectId, sha, files, tags);
+  await showMainPreview(projectId, sha, files, tags);
 }
 
-function showMainPreview(projectId: string, sha: string, files: FileMap, tags: string[]) {
+async function showMainPreview(projectId: string, sha: string, files: FileMap, tags: string[]) {
+  const project = await db.projects.get(projectId);
   if (useUI.getState().projectId !== projectId) return;
   bridge.expect(null);
-  useUI.getState().showPreview({ tag: { runId: 'view', sha, sessionId: uid('s') }, files, label: `main@${short(sha)}${tags.length ? ` (${tags.join(',')})` : ''}`, source: 'view', editableProjectId: projectId });
+  useUI.getState().showPreview({
+    tag: { runId: 'view', sha, sessionId: uid('s') }, files,
+    label: `main@${short(sha)}${tags.length ? ` (${tags.join(',')})` : ''}`,
+    source: 'view', editableProjectId: projectId,
+    storageNamespace: project?.scopedPreviewStorage ? projectId : undefined,
+  });
 }
 
 export async function resumeRun(runId: string) {
@@ -786,16 +799,20 @@ async function deliver(run: Run) {
   await db.projects.update(run.projectId, { currentVersion: run.version, updatedAt: Date.now(), mainNote: undefined });
   const wallMs = Date.now() - run.startedAt;
   await patchRun(run.id, { status: 'delivered', stage: 'deliver', deliveredSha: reportSha, reportSha, endedAt: Date.now(), wallMs });
+  const replayOnly = calls.length > 0 && calls.every((call) => call.provider === 'replay');
   const tokens = calls.reduce((s, c) => s + (c.usage?.total_tokens || 0), 0);
   const unknown = calls.some((c) => c.ok && c.provider !== 'replay' && !c.usage);
   const models = [...new Set(calls.filter((c) => c.ok && c.provider !== 'replay').map(describeModel))];
+  const usageLabel = run.source === 'code-edit' ? '0 tokens（手动修改）' : replayOnly ? '0 tokens（录制回放）'
+    : tokens ? `${tokens.toLocaleString()} tokens${unknown ? '（部分调用未返回 usage）' : ''}` : '未知';
+  const modelLabel = run.source === 'code-edit' ? '未调用' : replayOnly ? '录制回放' : models.join('、') || '未知';
   await addEvent({ projectId: run.projectId, runId: run.id, type: 'deliver', text: `main 快进到 ${short(reportSha)}，打 tag v${run.version}` });
   await addMessage({
     projectId: run.projectId, role: 'agent', agent: 'orchestrator', kind: 'summary', runId: run.id,
-    content: `v${run.version} 已交付 · commit ${short(reportSha)}\n验收：${latest.filter((r) => r.verdict === 'pass').length}/${latest.length} 通过${report.unverifiedOptional.length ? `（可选人工项未验证：${report.unverifiedOptional.join('、')}）` : ''}；修复 ${run.fixRound} 轮\n用量：${run.source === 'code-edit' ? '0 tokens（手动修改）' : tokens ? `${tokens.toLocaleString()} tokens` : '未知'}${unknown && tokens ? '（部分调用未返回 usage）' : ''}；耗时 ${(wallMs / 1000).toFixed(1)}s\n模型：${run.source === 'code-edit' ? '未调用' : models.join('、') || '未知'}`,
+    content: `v${run.version} 已交付 · commit ${short(reportSha)}\n验收：${latest.filter((r) => r.verdict === 'pass').length}/${latest.length} 通过${report.unverifiedOptional.length ? `（可选人工项未验证：${report.unverifiedOptional.join('、')}）` : ''}；修复 ${run.fixRound} 轮\n用量：${usageLabel}；耗时 ${(wallMs / 1000).toFixed(1)}s\n模型：${modelLabel}`,
   });
   bridge.expect(null);
-  showMainPreview(run.projectId, reportSha, deliveredFiles, [`v${run.version}`]);
+  await showMainPreview(run.projectId, reportSha, deliveredFiles, [`v${run.version}`]);
   useUI.getState().bumpGit();
 }
 

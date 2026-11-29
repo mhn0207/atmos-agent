@@ -1,0 +1,7 @@
+# Native frontend tooling needs its platform binaries. The package hooks below are optional.
+allowBuilds:
+  '@metagptx/vite-plugin-source-locator': false
+  '@swc/core': true
+  es5-ext: false
+  esbuild: true
+  simple-git-hooks: false

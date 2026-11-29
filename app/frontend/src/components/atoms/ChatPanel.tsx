@@ -3,7 +3,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { ArrowUp, GitBranchPlus } from 'lucide-react';
 import { db, STATUS_LABEL } from '@/lib/db';
 import { EXAMPLES, SAMPLE_PROMPTS } from '@/lib/examples';
-import { isRunActive, resolveChangeRequest, sendIdeation, startExampleFollowUp } from '@/lib/orchestrator';
+import { isRunActive, isWorkspaceBusy, resolveChangeRequest, sendIdeation, startExampleFollowUp } from '@/lib/orchestrator';
 import { useUI } from '@/lib/store';
 import PlanCard from './PlanCard';
 import { AgentAvatar } from './AgentAvatar';
@@ -12,6 +12,7 @@ export default function ChatPanel({ projectId }: { projectId: string }) {
   const writable = useUI((s) => s.writable);
   const ideating = useUI((s) => s.ideating);
   const ideationText = useUI((s) => s.ideationText);
+  const workspaceBusy = useUI(isWorkspaceBusy);
   const messages = useLiveQuery(() => db.messages.where('projectId').equals(projectId).sortBy('createdAt'), [projectId]) || [];
   const draft = useLiveQuery(() => db.drafts.get(projectId), [projectId]);
   const project = useLiveQuery(() => db.projects.get(projectId), [projectId]);
@@ -30,7 +31,8 @@ export default function ChatPanel({ projectId }: { projectId: string }) {
     await sendIdeation(projectId, v);
   };
   const example = EXAMPLES.find((e) => e.id === project?.example);
-  const showFollowUp = example?.followUp && project && project.currentVersion >= 1 && !runBusy && draft?.status === 'confirmed' && draft.kind === 'initial';
+  const showFollowUps = project?.currentVersion === 1 && !project.mainNote && draft?.status === 'confirmed'
+    && (lastRun?.status === 'delivered' || lastRun?.status === 'failed' || lastRun?.status === 'cancelled');
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -96,12 +98,13 @@ export default function ChatPanel({ projectId }: { projectId: string }) {
             </div>
           </div>
         )}
-        {showFollowUp && (
-          <button className="flex w-full items-center gap-2 rounded-[10px] border border-dashed border-warning/40 p-3 text-left hover:bg-accent" onClick={() => startExampleFollowUp(projectId)} disabled={!writable}>
-            <GitBranchPlus size={16} className="text-warning" />
-            <div><div className="font-semibold">{example!.followUp!.label}</div><div className="text-[11.5px] text-muted-foreground">{example!.followUp!.desc}</div></div>
+        {showFollowUps && example?.followUps?.map((followUp) => (
+          <button key={followUp.replay} className="flex w-full items-center gap-2 rounded-[10px] border border-dashed p-3 text-left hover:bg-accent disabled:opacity-50"
+            onClick={() => void startExampleFollowUp(projectId, followUp.replay)} disabled={!writable || ideating || workspaceBusy}>
+            <GitBranchPlus size={16} className="shrink-0 text-primary" />
+            <div><div className="font-semibold">{followUp.label}</div><div className="text-[11.5px] text-muted-foreground">{followUp.desc}</div></div>
           </button>
-        )}
+        ))}
         <div ref={endRef} />
       </div>
       <div className="border-t p-3">

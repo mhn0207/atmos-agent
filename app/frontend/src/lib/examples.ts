@@ -246,6 +246,15 @@ const ARCH_V1 = {
   notes: '纯前端，无外部服务',
 };
 
+const FILTER_ARCH = {
+  ...ARCH_V1,
+  files: [{ path: '/src/lib/filter.ts', purpose: '筛选逻辑' }, { path: '/src/components/FilterBar.tsx', purpose: '筛选按钮' }, { path: '/src/App.tsx', purpose: '接入筛选' }],
+  notes: '只新增筛选，不改动存储与已有组件，保证 AC-1~AC-3 回归通过',
+};
+const filterReplay = (body: string, broken: boolean) =>
+  file('create', '/src/lib/filter.ts', filterLib(body)) + file('create', '/src/components/FilterBar.tsx', FILTERBAR)
+  + file('update', '/src/App.tsx', appV2(broken)) + '<summary>新增筛选栏与筛选逻辑</summary>';
+
 export const REPLAYS: Record<string, ReplayScript> = {
   'todo-v1': {
     acceptance: JSON.stringify({ criteria: TODO_CRITERIA_V1 }),
@@ -257,13 +266,16 @@ export const REPLAYS: Record<string, ReplayScript> = {
       '<summary>创建待办清单：添加、完成统计、删除与 localStorage 持久化</summary>',
     fixes: [],
   },
+  'todo-v2': {
+    acceptance: JSON.stringify({ criteria: TODO_CRITERIA_V2 }),
+    architect: JSON.stringify(FILTER_ARCH),
+    engineer: filterReplay("  return todos.filter((todo) => f === 'all' || (f === 'active' ? !todo.done : todo.done));", false),
+    fixes: [],
+  },
   'todo-v2-fault': {
     acceptance: JSON.stringify({ criteria: TODO_CRITERIA_V2 }),
-    architect: JSON.stringify({ ...ARCH_V1, files: [{ path: '/src/lib/filter.ts', purpose: '筛选逻辑' }, { path: '/src/components/FilterBar.tsx', purpose: '筛选按钮' }, { path: '/src/App.tsx', purpose: '接入筛选' }], notes: '只新增筛选，不改动存储与已有组件，保证 AC-1~AC-3 回归通过' }),
-    engineer:
-      file('create', '/src/lib/filter.ts', filterLib("  return (todos as any).filtr((t: Todo) => (f === 'all' ? true : f === 'active' ? !t.done : t.done));")) +
-      file('create', '/src/components/FilterBar.tsx', FILTERBAR) + file('update', '/src/App.tsx', appV2(true)) +
-      '<summary>新增筛选栏与筛选逻辑</summary>',
+    architect: JSON.stringify(FILTER_ARCH),
+    engineer: filterReplay("  return (todos as any).filtr((t: Todo) => (f === 'all' ? true : f === 'active' ? !t.done : t.done));", true),
     fixes: [
       file('update', '/src/App.tsx', appV2(false)) + '<summary>修复 FilterBar 标签未闭合导致的编译错误</summary>',
       file('update', '/src/lib/filter.ts', filterLib("  return todos.filter((t) => (f === 'all' ? true : f === 'active' ? t.done : !t.done));")) + '<summary>修复 filtr 拼写错误导致的运行时异常</summary>',
@@ -280,25 +292,34 @@ export interface ExampleDef {
   reply: string;
   plan: PlanSpec;
   replay: string;
-  followUp?: { label: string; goal: string; plan: PlanSpec; replay: string; desc: string };
+  followUps?: { label: string; goal: string; plan: PlanSpec; replay: string; desc: string }[];
 }
 
 export const EXAMPLES: ExampleDef[] = [
   {
     id: 'todo',
     title: '待办清单（内置回放）',
-    desc: '无需模型调用，30 秒看完整闭环：方案 → 验收标准 → 多文件生成 → Git 提交 → 预览 → 自动验收 → 打 tag v1。',
+    desc: '无需模型 Key。确认方案后交付 v1，再体验一次故障复现和成功增量。',
     prompt: '做一个待办清单，可以添加、勾选完成、删除，刷新后数据还在。',
     reply: '需求很清晰。数据只保存在当前浏览器（localStorage），不做登录和跨设备同步；首版包含添加、完成统计、删除和刷新保留。方案卡如下，确认后开始生成。',
     plan: TODO_PLAN_V1,
     replay: 'todo-v1',
-    followUp: {
-      label: '故障复现：在 v1 上增加筛选（v2）',
-      desc: '录制的工程师输出依次触发编译错误、运行时异常和功能断言失败，3 轮修复用尽后转入 failed 分支，main 保持 v1。',
-      goal: '增加 全部 / 未完成 / 已完成 筛选',
-      plan: TODO_PLAN_V2,
-      replay: 'todo-v2-fault',
-    },
+    followUps: [
+      {
+        label: '故障复现：在 v1 上增加筛选（v2）',
+        desc: '三轮修复后查看失败分支，当前待办清单仍可用。',
+        goal: '增加 全部 / 未完成 / 已完成 筛选',
+        plan: TODO_PLAN_V2,
+        replay: 'todo-v2-fault',
+      },
+      {
+        label: '继续演示：交付筛选功能（v2）',
+        desc: '运行旧版回归和新增筛选断言，验收通过后对比 v1 与 v2。',
+        goal: '增加 全部 / 未完成 / 已完成 筛选',
+        plan: TODO_PLAN_V2,
+        replay: 'todo-v2',
+      },
+    ],
   },
 ];
 

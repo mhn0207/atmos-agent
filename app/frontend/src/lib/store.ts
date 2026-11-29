@@ -8,6 +8,7 @@ export interface PreviewState {
   label: string;
   source: 'run' | 'view';
   editableProjectId?: string;
+  storageNamespace?: string;
 }
 
 export interface LiveStream {

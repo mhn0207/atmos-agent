@@ -49,10 +49,13 @@ export default function PreviewPane({ visible }: { visible: boolean }) {
 }
 
 function PreviewSession({ preview, visible }: { preview: PreviewState; visible: boolean }) {
-  const { editableProjectId, tag } = preview;
+  const { editableProjectId, storageNamespace, tag } = preview;
   const writable = useUI((s) => s.writable);
   const busy = useUI(isWorkspaceBusy);
-  const sp = useMemo(() => toSandpack(preview.files, tag, llmEndpoint(), !!editableProjectId), [preview.files, tag, editableProjectId]);
+  const sp = useMemo(() => toSandpack(preview.files, tag, llmEndpoint(), {
+    selectable: !!editableProjectId,
+    storage: storageNamespace ? { projectId: storageNamespace } : editableProjectId ? 'legacy' : 'memory',
+  }), [preview.files, tag, editableProjectId, storageNamespace]);
   const stage = useRef<HTMLDivElement>(null);
   const request = useRef<string | null>(null);
   const [ready, setReady] = useState(false);

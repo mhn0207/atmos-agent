@@ -28,7 +28,7 @@ const LAST_KEY = 'atoms-demo-last-project';
 
 async function newProject(mode: 'ideation' | 'fast') {
   const id = uid('p_');
-  await db.projects.add({ id, name: '新项目', createdAt: Date.now(), updatedAt: Date.now(), currentVersion: 0, mode });
+  await db.projects.add({ id, name: '新项目', createdAt: Date.now(), updatedAt: Date.now(), currentVersion: 0, mode, scopedPreviewStorage: true });
   return id;
 }
 
@@ -76,8 +76,8 @@ function Welcome({ onOpen }: { onOpen: (id: string) => void }) {
             <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">新手引导 · 三步体验</div>
             <ol className="mt-2 space-y-2 text-[12.5px]">
               <li><b className="text-primary">1.</b> 打开内置示例（录制回放，不消耗模型额度），看完整闭环并得到 tag v1。</li>
-              <li><b className="text-primary">2.</b> 在示例里点「故障复现」，观察编译错误 → 运行时异常 → 断言失败的 3 轮修复，失败分支可预览，main 仍是 v1。</li>
-              <li><b className="text-primary">3.</b> 回到这里输入自己的想法，走一次真实模型调用（平台内置 claude-opus-4.6）。</li>
+              <li><b className="text-primary">2.</b> 点「故障复现」，观察失败候选如何保留，以及 v1 为什么还能使用。</li>
+              <li><b className="text-primary">3.</b> 点「继续演示」交付筛选功能，比较 v1 和 v2，再从代码页导出 ZIP。</li>
             </ol>
           </div>
           {EXAMPLES.map((ex) => (
@@ -99,7 +99,8 @@ function TopStats({ projectId }: { projectId: string }) {
   const lastRun = useLiveQuery(async () => (await db.runs.where('projectId').equals(projectId).sortBy('startedAt')).at(-1), [projectId]);
   const stats = useRunStats(lastRun?.id);
   if (!lastRun) return null;
-  return <span className="hidden font-code text-[11.5px] text-muted-foreground xl:inline">Token {stats?.tokens ? stats.tokens.toLocaleString() : '未知'} · 耗时 {(((lastRun.wallMs ?? Date.now() - lastRun.startedAt)) / 1000).toFixed(0)}s</span>;
+  const tokens = stats?.tokens ? stats.tokens.toLocaleString() : stats?.replay ? '0（回放）' : '未知';
+  return <span className="hidden font-code text-[11.5px] text-muted-foreground xl:inline">Token {tokens} · 耗时 {(((lastRun.wallMs ?? Date.now() - lastRun.startedAt)) / 1000).toFixed(0)}s</span>;
 }
 
 export default function Index() {

@@ -35,6 +35,7 @@ export interface Project {
   mode: 'ideation' | 'fast';
   example?: string;
   mainNote?: string;
+  scopedPreviewStorage?: boolean;
 }
 
 export interface ChatOption { label: string; impact?: string }

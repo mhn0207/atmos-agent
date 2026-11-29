@@ -71,6 +71,7 @@ export default function PlanCard({ draft, writable }: { draft: Draft; writable: 
     <div className="rounded-[10px] border bg-card p-3" data-testid="plan-card">
       <div className="flex items-center gap-2">
         <span className="rounded-md bg-primary/15 px-1.5 py-0.5 text-[11px] font-semibold text-primary">方案卡 · 修订 {draft.revision}</span>
+        {draft.replay && <span className="text-[11px] text-muted-foreground">固定回放</span>}
         {draft.kind === 'incremental' && <span className="rounded-md border px-1.5 py-0.5 text-[11px] text-muted-foreground">增量 · 基于 v{draft.baseVersion}</span>}
         {draft.editedByUser && <span className="text-[11px] text-warning">已手动编辑</span>}
         {confirmed && <span className="ml-auto text-[11px] text-primary">已确认</span>}
@@ -115,7 +116,7 @@ export default function PlanCard({ draft, writable }: { draft: Draft; writable: 
           {p.acceptanceApproach && <Section label="验收方式">{p.acceptanceApproach}</Section>}
           {!confirmed && (
             <div className="mt-3 flex justify-end gap-2">
-              <button disabled={!writable} className="inline-flex h-8 items-center gap-1 rounded-lg border px-3 text-[12px] hover:bg-accent disabled:opacity-40" onClick={startEdit}><Pencil size={13} />编辑</button>
+              {!draft.replay && <button disabled={!writable} className="inline-flex h-8 items-center gap-1 rounded-lg border px-3 text-[12px] hover:bg-accent disabled:opacity-40" onClick={startEdit}><Pencil size={13} />编辑</button>}
               <button disabled={!writable} data-testid="confirm-plan" className="inline-flex h-8 items-center gap-1 rounded-lg bg-primary px-3 text-[12px] font-semibold text-primary-foreground disabled:opacity-40" onClick={() => confirmDraft(draft.projectId)}><Play size={13} />确认并生成</button>
             </div>
           )}

@@ -62,7 +62,7 @@ last_updated: 2026-11-29T12:58:34Z
 | T16 | Release V1 验收：在公开地址跑通评委场景 S1、S2、S3，并核对 V1 验收清单 | Mike | in_progress | T15 |
 | T17 | Release V2：在线编辑与导出 ZIP | Mike | pending | T16 |
 | T18 | Release V3：圈选修改、GitHub 推送、云端分享，全部覆盖后再发布 V3 | Mike | pending | T17 |
-| T19 | GitHub 仓库：推送到已有仓库 https://github.com/mhn0207/atmos-agent ，用 github_publish.py 在临时克隆中同步并合并后只推 main、不推 tag，Token 不落盘；README 补充版本迭代说明；用户已确认 .wiki.md 与 app/start_app_v2.sh 一起推送；暂缓推送，等待用户配置 GITHUB_TOKEN | Alex | blocked |  |
+| T19 | GitHub 仓库：推送到已有仓库 https://github.com/mhn0207/atmos-agent ，用 github_publish.py 在临时克隆中同步并合并后只推 main、不推 tag，Token 不落盘；README 补充版本迭代说明；用户已确认 .wiki.md 与 app/start_app_v2.sh 一起推送；已推送，远端 main=c7f6217246e2c46ee64f5b64e3de7b276f5ea71d | Alex | done |  |
 
 ## Progress Log
 
@@ -75,3 +75,5 @@ last_updated: 2026-11-29T12:58:34Z
 - 2026-11-29 Alex：T19 被阻塞：Git 目录只读（平台自动提交），没法手动提交；已用本地裸仓库验证脚本推送成功（main + tag，含 LFS）；运行环境读不到 GITHUB_TOKEN，因此还没推送到 GitHub。
 - 2026-11-29 Alex：T19 改为推送到已有仓库 mhn0207/atmos-agent（远端 main=3021bfa，只有 LICENSE，公开可读）；dry-run 成功（合并后将推送 0bc5d37，只推 main、不推 tag）；读不到 GITHUB_TOKEN，因此还没推送。
 - 2026-11-29 Alex：网关仍返回 code=auth（claude-opus-4.6 与 /app-chat 各探测 1 次），S1/S3 复测阻塞；平台修复：runner 中止残留请求、click 等待按钮可用、未声明依赖提交前拦截并按 import 自动装白名单包、工程师/验收提示约束状态与 id 生成、凭证错误归为 auth 不计修复轮次；DSL 回归 4/4、P2 8/8、S2 全部通过，tsc/lint/build 通过。
+- 2026-11-29 Alex：T19 完成：GITHUB_TOKEN 已注入（fine-grained，push=true）；先 dry-run，再正式推送 main 到 mhn0207/atmos-agent（3021bfa..c7f6217，合并保留 LICENSE，无 force、无 tag）；全新克隆核对：222 个文件，含 README、app/frontend、app/backend、.wiki.md、app/start_app_v2.sh，没有 node_modules、dist、.env*，也没有 Token 字符串。
+- 2026-11-29 Alex：网关根因查明：FuncSea 状态 READY，AI Key 和 Base URL 都已注入；用同一 Key 直接请求上游（SDK 和 curl 各 1 次最小请求），均返回 403 code=insufficient_ai_balance，即 AI 余额耗尽，不是凭证失效。llm_proxy 已改为识别余额错误：返回 code=quota、提示充值，不做鉴权重试（py_compile 通过，/chat 实测返回 quota）。S1/S3 需要用户充值 Cloud & AI Wallet 后才能重跑；因 S1/S3 未通过，本轮未推送 GitHub。

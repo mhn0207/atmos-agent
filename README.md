@@ -38,7 +38,7 @@
 | P2 写文件 → commit → 预览 → 注入错误 → 恢复 | 通过（无头替身） | 8/8 项通过：回读一致；运行时错误 `t.filtr is not a function` 和编译错误都被采集；失败时 main 不变；恢复提交与 v1 内容一致，预览 0 错误；过期事件被丢弃 |
 | S2 故障与修复 | 通过（无头替身） | v1 的 AC-1..3 经 postMessage 回传通过；v2 修复链：BUILD → RUNTIME（todos.filtr）→ AC-5（数量 1）→ AC-5（数量 3），fixRound=3，状态 failed；`failed/v2/*` 分支与 main=v1 都能分别预览 |
 | DSL 回归（不调用模型） | 通过（无头替身） | 受控输入 + 模块级 sending 状态 + 挂起请求：T-1 发送、T-2 上条请求挂起后的新测试、T-3 刷新后保留并可继续发送全部通过；import 了 uuid 但 package.json 未声明，在提交前被拦截 |
-| S1 复测（第二轮修复后） | 阻塞 | 网关对 claude-opus-4.6 和 /app-chat 都返回 `code=auth`「平台模型凭证无效或未配置（服务端问题）」，只探测各 1 次，未继续重试；修复后的 S1/S3 待网关恢复后重跑 |
+| S1 复测（第二轮修复后） | 阻塞：AI 余额不足 | 根因已查明：用后端同一份 AI Key 直接请求上游（openai SDK 和 curl 各 1 次最小请求），都返回 HTTP 403 `{"code":"insufficient_ai_balance","message":"AI balance is insufficient to finish the operation. Please go to the settings to top up."}`。凭证本身有效（FuncSea 状态 READY），只是余额用完；第一轮 S1 的 5 次调用成功，说明是中途耗尽。原先把 403 一律归为「凭证无效」，现已改为识别余额错误：返回 `code=quota` 并提示充值，也不再做无意义的鉴权重试。S1/S3 需要充值后重跑 |
 | S1 真实生成 | 部分通过 / 未完成 | 真实调用 claude-opus-4.6 共 5 次，usage 来自接口，合计 48,349 tokens，每次都有 request_id；第 0 轮缺少 `uuid` 依赖导致构建失败 → 第 1 轮修复后构建和运行通过，AC-1、AC-2 通过，AC-3/4/5 失败（发送按钮处于禁用状态）；第 2 轮修复时，平台 AI 网关对所有模型持续返回凭证错误，run 被中断（interrupted），未打 tag |
 | S1 生成应用调用 /app-chat | 未验证 | S1 没有交付，因此无法检查页面上的 request_id；服务端此前已用 curl 验证 /app-chat 流式返回正常 |
 | S3 增量开发 | 未验证 | 依赖 S1 交付，网关故障期间无法运行；v1→v2 diff 和新旧版本分别预览的代码路径，只在 S2 的 failed 分支预览中覆盖到 |
@@ -50,7 +50,7 @@
 ## 已知限制
 - 内置模型可能限流，或当日额度用完；此时界面会提示等待时间，也可以在「模型设置」中改用自定义接口（需要支持 CORS）。
 - 验收 runner 在每条测试开始前、以及 reload 步骤中，会中止生成应用进行中的 fetch 请求；click 步骤最多等待 3 秒让按钮变为可用。依赖真实模型回复的标准默认标为人工项。
-- 平台网关凭证错误以 `auth` 类型返回，run 被标为 interrupted，不计入修复轮次。
+- 平台网关凭证错误以 `auth` 类型返回，AI 余额不足（`insufficient_ai_balance`）以 `quota` 类型返回；两种情况下 run 都会被标为 interrupted，不计入修复轮次，界面会分别提示「检查凭证」或「充值后点继续，或改用自定义接口」。
 - 平台 AI 网关偶发鉴权错误时，服务端会在打开流之前退避重试 2 次；如果仍然失败，run 会标记为 interrupted，可从检查点继续。
 - Sandpack 公共 bundler 首次解析依赖较慢，预览超时会自动重试 2 次，不消耗修复预算。
 - DSL 中的 reload 并非真实页面重载：它通过卸载并重新挂载 App 来模拟，localStorage 会保留，但模块级变量不会重置。含 reload 步骤的验收记录会自动附上这条限制说明。
@@ -59,7 +59,7 @@
 - V1 只提供只读代码查看；在线编辑、导出 ZIP（V2），圈选修改、GitHub 推送、云端分享（V3）尚未实现。
 
 ## GitHub 仓库与版本迭代
-- 目标仓库：https://github.com/mhn0207/atmos-agent （已由用户创建，脚本不会新建仓库）。状态：尚未推送，待配置 Token。
+- 目标仓库：https://github.com/mhn0207/atmos-agent （已由用户创建，脚本不会新建仓库）。状态：2026-11-29 已推送 main，远端 sha 为 `c7f6217246e2c46ee64f5b64e3de7b276f5ea71d`，未推送任何 tag，保留了远端 LICENSE 初始提交。之后迭代时重复执行发布命令即可。
 - 配置 Token：在 Atoms Cloud > Keys 中添加 `GITHUB_TOKEN`（fine-grained token，需要该仓库的 Contents: Read and write 权限）。不要把 Token 写进代码、`.env` 或提交记录。
 - 发布：在仓库根目录执行 `python app/backend/scripts/github_publish.py --include-worktree`。
   - 脚本先把本地仓库克隆到可写的临时目录。

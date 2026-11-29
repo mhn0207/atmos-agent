@@ -205,9 +205,16 @@ def _sse(payload: dict) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+def _is_balance_error(exc: Exception) -> bool:
+    text = str(exc)
+    return "insufficient_ai_balance" in text or "balance is insufficient" in text
+
+
 def _classify_upstream(exc: Exception) -> tuple[str, str]:
     name = type(exc).__name__
     text = str(exc)
+    if _is_balance_error(exc):
+        return "quota", "平台 AI 余额不足（insufficient_ai_balance），请在 Atoms 设置中充值后再试；也可在「模型设置」改用自定义接口。"
     if "RateLimit" in name or "429" in text:
         return "rate_limit", "上游模型服务限流，请稍后重试。"
     if "Timeout" in name:
@@ -241,6 +248,8 @@ TRANSIENT_AUTH_RETRIES = 2
 
 
 def _is_transient_auth(exc: Exception) -> bool:
+    if _is_balance_error(exc):
+        return False
     name = type(exc).__name__
     return "Authentication" in name or "PermissionDenied" in name or "InternalServer" in name
 

@@ -7,6 +7,7 @@ export interface PreviewState {
   files: FileMap;
   label: string;
   source: 'run' | 'view';
+  editableProjectId?: string;
 }
 
 export interface LiveStream {

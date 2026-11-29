@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
+import { toast } from 'sonner';
 import { Boxes, Code2, GitBranch, GitCompare, Lock, Play, Plus, Radio, Settings2, Sparkles, Trash2, Zap } from 'lucide-react';
 import ChatPanel from '@/components/atoms/ChatPanel';
 import CodeView from '@/components/atoms/CodeView';
@@ -13,7 +14,7 @@ import { db, getLlmSettings, uid } from '@/lib/db';
 import { settingsLabel } from '@/lib/llm';
 import { EXAMPLES, SAMPLE_PROMPTS } from '@/lib/examples';
 import { acquireProjectLock } from '@/lib/lock';
-import { createExampleProject, reconcileProject, restorePreviewToMain, sendIdeation } from '@/lib/orchestrator';
+import { createExampleProject, isWorkspaceBusy, reconcileProject, restorePreviewToMain, sendIdeation } from '@/lib/orchestrator';
 import { useUI, type RightTab } from '@/lib/store';
 
 const TABS: { key: RightTab; label: string; icon: typeof Play }[] = [
@@ -129,9 +130,16 @@ export default function Index() {
     return () => lock.release();
   }, [projectId]);
 
-  const open = (id: string | null) => { useUI.getState().setProject(id); if (!id) localStorage.removeItem(LAST_KEY); };
+  const open = (id: string | null) => {
+    if (isWorkspaceBusy()) {
+      toast.error('当前运行结束后可以切换项目。');
+      return;
+    }
+    useUI.getState().setProject(id);
+    if (!id) localStorage.removeItem(LAST_KEY);
+  };
   const remove = async () => {
-    if (!project || !window.confirm(`删除项目「${project.name}」？本地仓库与记录都会清除。`)) return;
+    if (!project || isWorkspaceBusy() || !window.confirm(`删除项目「${project.name}」？本地仓库与记录都会清除。`)) return;
     const id = project.id;
     open(null);
     await Promise.all([db.projects.delete(id), db.messages.where('projectId').equals(id).delete(), db.runs.where('projectId').equals(id).delete(), db.records.where('projectId').equals(id).delete(), db.events.where('projectId').equals(id).delete(), db.calls.where('projectId').equals(id).delete(), db.drafts.delete(id)]);
@@ -194,7 +202,9 @@ export default function Index() {
             <div className="relative min-h-0 flex-1">
               <PreviewPane visible={rightTab === 'preview'} />
               {rightTab === 'stream' && <div className="absolute inset-0"><StreamView projectId={project.id} /></div>}
-              {rightTab === 'code' && <div className="absolute inset-0"><CodeView /></div>}
+              <div className="absolute inset-0" hidden={rightTab !== 'code'}>
+                <CodeView key={project.id} projectId={project.id} projectName={project.name} hasCurrentVersion={project.currentVersion > 0} />
+              </div>
               {rightTab === 'git' && <div className="absolute inset-0"><GitPanel projectId={project.id} /></div>}
               {rightTab === 'diff' && <div className="absolute inset-0"><DiffView projectId={project.id} /></div>}
             </div>

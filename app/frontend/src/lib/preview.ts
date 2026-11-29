@@ -178,16 +178,22 @@ export function importedPackages(files: FileMap): string[] {
   return [...out];
 }
 
-/** 把仓库快照转换为 Sandpack 文件；用平台入口挂载 App，不改动生成代码 */
-export function toSandpack(files: FileMap, tag: PreviewTag, llmEndpoint: string) {
-  const app = appFiles(files);
-  const sp: Record<string, string> = {};
-  for (const [p, c] of Object.entries(app)) if (p !== '/package.json' && p !== '/index.html') sp[p] = c;
+/** 使用与 Sandpack 一致的白名单依赖版本。 */
+export function appDependencies(app: FileMap) {
   let deps: Record<string, string> = {};
   try { deps = JSON.parse(app['/package.json'] || '{}').dependencies || {}; } catch { /* validated before commit */ }
   const dependencies: Record<string, string> = { react: DEPENDENCY_WHITELIST.react, 'react-dom': DEPENDENCY_WHITELIST['react-dom'] };
   // 白名单包只要被 import 就一并安装，即使 package.json 漏写
   for (const k of [...Object.keys(deps), ...importedPackages(app)]) if (k in DEPENDENCY_WHITELIST) dependencies[k] = DEPENDENCY_WHITELIST[k];
+  return dependencies;
+}
+
+/** 把仓库快照转换为 Sandpack 文件；用平台入口挂载 App，不改动生成代码 */
+export function toSandpack(files: FileMap, tag: PreviewTag, llmEndpoint: string) {
+  const app = appFiles(files);
+  const sp: Record<string, string> = {};
+  for (const [p, c] of Object.entries(app)) if (p !== '/package.json' && p !== '/index.html') sp[p] = c;
+  const dependencies = appDependencies(app);
   sp['/__atoms__/runner.tsx'] = RUNNER_SOURCE(tag, llmEndpoint);
   const css = app['/src/styles.css'] ? `import '../src/styles.css';\n` : '';
   sp['/__atoms__/entry.tsx'] = `import { installRunner } from './runner';\n${css}import App from '../src/App';\ninstallRunner(App);\n`;

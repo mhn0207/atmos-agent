@@ -60,7 +60,7 @@ last_updated: 2026-11-29T12:58:34Z
 | T14 | 部署：静态前端 + /api/llm Edge Function（模型白名单、速率限制、匿名额度、超时、生成应用受限路由） | Mike | blocked | T8,T13 |
 | T15 | 编写 README：运行与部署条件、本地数据说明、已知限制与取舍、S1–S3 复现步骤、未决事项 | Mike | done | T14 |
 | T16 | Release V1 验收：在公开地址跑通评委场景 S1、S2、S3，并核对 V1 验收清单 | Mike | in_progress | T15 |
-| T17 | Release V2：在线编辑与导出 ZIP | Mike | pending | T16 |
+| T17 | Release V2：在线编辑与导出 ZIP，功能已实现在本地分支，正式验收待完成 | Mike | in_progress | T16 |
 | T18 | Release V3：圈选修改、GitHub 推送、云端分享，全部覆盖后再发布 V3 | Mike | pending | T17 |
 | T19 | GitHub 仓库：推送到已有仓库 https://github.com/mhn0207/atmos-agent ，用 github_publish.py 在临时克隆中同步并合并后只推 main、不推 tag，Token 不落盘；README 补充版本迭代说明；用户已确认 .wiki.md 与 app/start_app_v2.sh 一起推送；已推送，远端 main=c7f6217246e2c46ee64f5b64e3de7b276f5ea71d | Alex | done |  |
 

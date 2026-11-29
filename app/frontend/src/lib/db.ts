@@ -1,5 +1,6 @@
 import Dexie, { type Table } from 'dexie';
 import type { LlmSettings, Usage } from './llm';
+import type { FileMap } from './gitws';
 import type { ArchSpec, Criterion, PlanSpec } from './agents';
 
 export type RunStatus = 'running' | 'awaiting_confirmation' | 'awaiting_preview' | 'needs_fix' | 'delivered' | 'failed' | 'cancelled' | 'interrupted' | 'orphan';
@@ -113,6 +114,8 @@ export interface Run {
   failedBranch?: string;
   previewSessionId?: string;
   replay?: string;
+  source?: 'code-edit';
+  codeEdits?: FileMap;
   lastVerifiedSha?: string;
   lastEvidence?: string;
   fixInProgress?: boolean;

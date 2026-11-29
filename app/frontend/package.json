@@ -53,6 +53,7 @@
     "dexie-react-hooks": "^4.4.0",
     "diff": "^9.0.0",
     "embla-carousel-react": "^8.3.0",
+    "fflate": "0.8.2",
     "input-otp": "^1.2.4",
     "isomorphic-git": "^1.44.19",
     "lucide-react": "^0.462.0",

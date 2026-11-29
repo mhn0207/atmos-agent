@@ -1,19 +1,21 @@
 /**
  * 无头自测台：真实的编排器 / Git(LightningFS) / Dexie / ChangeSet / runner / bridge 代码 +
  * 真实同源模型代理；仅把 Sandpack 替换为「esbuild 打包 + 独立 jsdom 窗口」的预览替身。
- * 用法：node e2e/.out/run.mjs <p2|s2|s1|s3|all>
+ * 用法：node --import fake-indexeddb/auto e2e/.out/run.mjs <p2|s2|s1|s13|dsl|v2|all>
  */
 import 'fake-indexeddb/auto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { strFromU8, unzipSync } from 'fflate';
 import { JSDOM, VirtualConsole } from 'jsdom';
 import * as esbuild from 'esbuild';
 
 const ORIGIN = process.env.E2E_ORIGIN || 'http://127.0.0.1:8000';
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', '..');
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const NODE_MODULES = path.join(ROOT, 'node_modules');
-const RESULTS = path.join(ROOT, 'e2e', 'results');
+const RESULTS = process.env.E2E_RESULTS_DIR || path.join(ROOT, 'e2e', 'results');
 
 const quiet = new VirtualConsole();
 const host = new JSDOM('<!doctype html><html><body></body></html>', { url: ORIGIN + '/', pretendToBeVisual: true, virtualConsole: quiet });
@@ -39,6 +41,7 @@ const orch = await import('../src/lib/orchestrator');
 const { REPLAYS } = await import('../src/lib/examples');
 const { parseChangeSet, validateChangeSet } = await import('../src/lib/changeset');
 const { ATOMS_AI_FILE } = await import('../src/lib/capabilities');
+const { exportAppZip } = await import('../src/lib/export-app');
 
 /* ------------------------- 预览替身 ------------------------- */
 interface Mounted { buildError?: string; runtime: Promise<any>; win?: any; appChat: any[] }
@@ -363,9 +366,72 @@ async function dsl() {
   results.dsl = out;
 }
 
+async function v2() {
+  say('== Release V2：编辑代码、回归验收与 ZIP 导出 ==');
+  const out: ReturnType<typeof check>[] = [];
+  const pid = await orch.createExampleProject('todo');
+  useUI.getState().setProject(pid);
+  await orch.confirmDraft(pid);
+  const v1 = await waitRun(pid, terminal, 120000, 1);
+  if (v1.status !== 'delivered') throw new Error('待办示例未交付');
+  await orch.restorePreviewToMain(pid);
+  const ws = new GitWorkspace(pid);
+  const baseSha = await ws.resolve('v1');
+  const base = await ws.readTree(baseSha);
+  const appPath = '/src/App.tsx';
+
+  const invalid = await orch.submitCodeEdit(pid, baseSha, {
+    [appPath]: `import './missing-module';\n${base[appPath]}`,
+  }).then(() => '', (e: Error) => e.message);
+  out.push(check('无效 import 在提交前被拦截', invalid.includes('missing-module') && (await ws.listBranches()).join(',') === 'main', invalid));
+
+  const brokenId = await orch.submitCodeEdit(pid, baseSha, {
+    [appPath]: base[appPath].replace('data-testid="todo-list"', 'data-testid="changed-list"'),
+  });
+  const broken = await waitRun(pid, terminal, 120000, 2);
+  const failure = await recordsOf(brokenId);
+  const noCalls = await db.calls.where('runId').equals(brokenId).count() === 0;
+  out.push(check('回归失败保留候选，main 仍是 v1', broken.id === brokenId && broken.status === 'failed'
+    && !!broken.failedBranch && (await ws.listBranches()).includes(broken.failedBranch) && await ws.resolve('main') === baseSha
+    && failure.some((record) => record.regression && record.verdict === 'fail') && noCalls,
+  `status=${broken.status}，失败分支 ${broken.failedBranch}，模型调用 ${noCalls ? 0 : '有'}`));
+
+  await orch.restorePreviewToMain(pid);
+  const edits = {
+    [appPath]: base[appPath].replace('<h1>待办清单</h1>', '<h1>我的待办</h1>'),
+    '/src/styles.css': base['/src/styles.css'] + '\nheader h1 { letter-spacing: 1px; }\n',
+  };
+  const editId = await orch.submitCodeEdit(pid, baseSha, edits);
+  const retry = await orch.submitCodeEdit(pid, baseSha, edits).then(() => '', (e: Error) => e.message);
+  out.push(check('验收进行中拒绝重复提交', retry.includes('正在处理'), retry));
+  const delivered = await waitRun(pid, (status) => terminal(status), 120000, 2);
+  if (delivered.id !== editId || delivered.status !== 'delivered') throw new Error('修正后的手动版本未交付');
+  const files = await ws.readTree('v2');
+  const records = await recordsOf(editId);
+  out.push(check('两份源码通过旧版回归后交付', files[appPath] === edits[appPath] && files['/src/styles.css'] === edits['/src/styles.css']
+    && (await ws.resolve('main')) === (await ws.resolve('v2')) && (await ws.resolve('v1')) === baseSha
+    && records.filter((record) => record.regression && record.method === 'auto_dom' && record.verdict === 'pass').length === 3,
+  `main=${short(delivered.deliveredSha)}，v1=${short(baseSha)}`));
+
+  await orch.previewCommit(pid, baseSha, 'v1（历史）');
+  const historical = await orch.submitCodeEdit(pid, baseSha, edits).then(() => '', (e: Error) => e.message);
+  out.push(check('历史版本只读', historical.includes('打开当前版本'), historical));
+
+  const archive = await exportAppZip(files, delivered.deliveredSha!);
+  const entries = unzipSync(new Uint8Array(await archive.arrayBuffer()));
+  const pkg = JSON.parse(strFromU8(entries['package.json']));
+  out.push(check('ZIP 保留选定快照源码并补齐启动配置', strFromU8(entries['src/App.tsx']) === edits[appPath]
+    && strFromU8(entries['src/styles.css']) === edits['/src/styles.css'] && !!entries['index.html']
+    && pkg.scripts.build === 'vite build' && !Object.keys(entries).some((name) => name.startsWith('.atoms/')),
+  `${Object.keys(entries).length} 个文件，${archive.size} 字节`));
+  results.v2 = out;
+}
+
 const mode = process.argv[2] || 'all';
+let crashed = false;
 try {
   if (mode === 'dsl') await dsl();
+  if (mode === 'v2') await v2();
   if (mode === 'p2' || mode === 'all') await p2();
   if (mode === 's2' || mode === 'all') await s2();
   if (mode === 's1' || mode === 's13' || mode === 'all') {
@@ -376,11 +442,13 @@ try {
     }
   }
 } catch (e: any) {
+  crashed = true;
   say(`ERROR ${e?.stack || e}`);
 } finally {
   fs.mkdirSync(RESULTS, { recursive: true });
   fs.writeFileSync(path.join(RESULTS, `${mode}-report.json`), JSON.stringify(results, null, 2));
   fs.writeFileSync(path.join(RESULTS, `${mode}-log.txt`), log.join('\n'));
   say('done');
-  process.exit(0);
+  const checks = Object.values(results).flatMap((result) => Array.isArray(result) ? result : result.checks);
+  process.exit(crashed || !checks.length || checks.some((result) => !result.ok) ? 1 : 0);
 }

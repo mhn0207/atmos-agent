@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Eye, GitBranch, GitCompare, History } from 'lucide-react';
 import { GitWorkspace } from '@/lib/gitws';
-import { branchFrom, previewCommit, restoreMain, short } from '@/lib/orchestrator';
+import { branchFrom, isWorkspaceBusy, previewCommit, restoreMain, restorePreviewToMain, short } from '@/lib/orchestrator';
 import { useUI } from '@/lib/store';
 
 interface CommitRow { oid: string; message: string; time: number; parents: string[]; branches: string[] }
@@ -9,6 +9,7 @@ interface CommitRow { oid: string; message: string; time: number; parents: strin
 export default function GitPanel({ projectId }: { projectId: string }) {
   const tick = useUI((s) => s.gitTick);
   const writable = useUI((s) => s.writable);
+  const busy = useUI(isWorkspaceBusy);
   const [commits, setCommits] = useState<CommitRow[]>([]);
   const [tags, setTags] = useState<Record<string, string[]>>({});
   const [branches, setBranches] = useState<{ name: string; oid: string }[]>([]);
@@ -38,7 +39,12 @@ export default function GitPanel({ projectId }: { projectId: string }) {
       <div className="flex flex-wrap gap-1.5 p-3">
         {branches.length === 0 && <span className="text-muted-foreground">仓库为空 · 暂无可用版本</span>}
         {branches.map((b) => (
-          <button key={b.name} onClick={() => previewCommit(projectId, b.oid, `${b.name} @ ${short(b.oid)}`)} title="预览该分支（只读）"
+          <button key={b.name} disabled={busy} onClick={() => {
+            if (b.name === 'main') {
+              void restorePreviewToMain(projectId);
+              useUI.getState().setRightTab('preview');
+            } else void previewCommit(projectId, b.oid, `${b.name} @ ${short(b.oid)}`);
+          }} title={b.name === 'main' ? '打开当前版本' : '预览该分支（只读）'}
             className={`rounded-md border px-2 py-0.5 font-code text-[11px] hover:bg-accent ${b.name === 'main' ? 'border-primary/60 text-primary' : b.name.startsWith('failed/') ? 'border-destructive/50 text-destructive' : b.name.startsWith('candidate/') ? 'text-warning' : ''}`}>
             {b.name} <span className="text-muted-foreground">{short(b.oid)}</span>
           </button>
@@ -59,11 +65,11 @@ export default function GitPanel({ projectId }: { projectId: string }) {
           </div>
           <div className="mt-0.5 text-[12px]">{c.message}</div>
           <div className="mt-1 flex flex-wrap gap-1">
-            <button className="inline-flex h-6 items-center gap-1 rounded-md border px-1.5 text-[11px] hover:bg-accent" onClick={() => previewCommit(projectId, c.oid, `${labelOf(c)} @ ${short(c.oid)}（历史，只读）`)}><Eye size={11} />预览</button>
+            <button disabled={busy} className="inline-flex h-6 items-center gap-1 rounded-md border px-1.5 text-[11px] hover:bg-accent disabled:opacity-40" onClick={() => previewCommit(projectId, c.oid, `${labelOf(c)} @ ${short(c.oid)}（历史，只读）`)}><Eye size={11} />预览</button>
             <button className="inline-flex h-6 items-center gap-1 rounded-md border px-1.5 text-[11px] hover:bg-accent" onClick={() => { useUI.getState().setDiffPair({ from: c.parents[0] || c.oid, to: c.oid }); useUI.getState().setRightTab('diff'); }}><GitCompare size={11} />查看改动</button>
             <button disabled={!writable} className="inline-flex h-6 items-center gap-1 rounded-md border px-1.5 text-[11px] hover:bg-accent disabled:opacity-40" onClick={() => { const n = window.prompt('新分支名（将创建 branch/<名称>）', `from-${short(c.oid)}`); if (n) branchFrom(projectId, c.oid, n); }}><GitBranch size={11} />开分支</button>
             {mainSha && c.oid !== mainSha && (
-              <button disabled={!writable} className="inline-flex h-6 items-center gap-1 rounded-md border px-1.5 text-[11px] hover:bg-accent disabled:opacity-40" onClick={() => { if (window.confirm(`把当前版本（main）恢复到 ${labelOf(c)}？会在 main 上新增一个恢复提交，不删除历史。`)) restoreMain(projectId, c.oid, labelOf(c)); }}><History size={11} />恢复到此</button>
+              <button disabled={!writable || busy} className="inline-flex h-6 items-center gap-1 rounded-md border px-1.5 text-[11px] hover:bg-accent disabled:opacity-40" onClick={() => { if (window.confirm(`把当前版本（main）恢复到 ${labelOf(c)}？会在 main 上新增一个恢复提交，不删除历史。`)) restoreMain(projectId, c.oid, labelOf(c)); }}><History size={11} />恢复到此</button>
             )}
           </div>
         </div>

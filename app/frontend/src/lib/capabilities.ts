@@ -26,6 +26,11 @@ export const ALLOWED_PATH_RULES: { pattern: RegExp; desc: string }[] = [
   { pattern: /^\/src\/data\/[A-Za-z0-9_\-/]+\.(ts|json)$/, desc: '/src/data/*（可选）' },
 ];
 
+export function isEditableAppFile(path: string) {
+  return path.startsWith('/src/') && path !== '/src/main.tsx'
+    && !PLATFORM_FILES.includes(path) && ALLOWED_PATH_RULES.some((rule) => rule.pattern.test(path));
+}
+
 export const CAPABILITIES = {
   version: '2026-11-29',
   runtime: {
@@ -48,8 +53,8 @@ export const CAPABILITIES = {
     notAllowed: ['需要私密密钥的第三方服务（密钥会暴露在浏览器）', '支付', '真实登录 / OAuth', '独立后端 / 数据库'],
   },
   secrets: '生成应用内不得硬编码任何密钥；如需用户自己的 Key，只能让最终用户在应用界面输入并存 localStorage，并提示风险',
-  deployment: '生成应用只在 Atoms Demo 内预览（Sandpack），V1 不提供独立部署 / 分享；Release V3 计划云端分享',
-  laterVersions: { V2: ['在线编辑', '导出 ZIP'], V3: ['圈选修改', 'GitHub 推送', '云端分享'], future: ['登录', '跨设备同步', '支付', '独立后端'] },
+  deployment: '生成应用在 Atoms Demo 内预览（Sandpack），也可导出源码 ZIP 后在本地运行。Release V3 计划云端分享',
+  laterVersions: { V3: ['圈选修改', 'GitHub 推送', '云端分享'], future: ['登录', '跨设备同步', '支付', '独立后端'] },
   testing: {
     automatic: ['构建成功（bundler 无编译错误）', '页面可运行（挂载 5 秒内无未捕获异常 / console.error 且 #root 非空）', 'DOM 断言 DSL：type / click / expectText / expectVisible / expectCount / reload / wait'],
     manual: '无法自动断言的项标为 manual，需用户在验收面板确认',

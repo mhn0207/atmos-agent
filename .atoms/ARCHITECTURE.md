@@ -10,6 +10,8 @@
 → PreviewPane（Sandpack，注入 /__atoms__/runner.tsx，tag = runId+sha+sessionId）→ bridge（过滤过期事件）→ 验收记录（build/runtime/auto_dom/manual）
 → 通过：报告 commit → main 快进 → tag vN；失败：修复（共用 3 轮）→ 用尽后改名为 failed/vN/runId，main 不变。
 
+手动修改复用候选分支、预览、验收与交付。改动基于打开编辑器时的 main 提交，沿用旧版验收标准作为回归项。失败候选转为 failed 分支，用户可以回到编辑器修改后再提交。ZIP 从选定快照提取应用源码，使用与 Sandpack 相同的依赖白名单版本生成本地启动配置。
+
 ## 模块
 | 模块 | 文件 | 说明 |
 |---|---|---|

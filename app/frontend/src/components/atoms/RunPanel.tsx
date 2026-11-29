@@ -5,11 +5,12 @@ import { db, STAGE_LABEL, STATUS_LABEL, type AcceptanceRecord, type Run, type St
 import { estimateCost } from '@/lib/llm';
 import { describeModel } from '@/lib/orchestrator';
 import {
-  MAX_FIX_ROUNDS, cancelRun, confirmManual, isRunActive, latestRecords, previewCommit, resumeRun, short,
+  MAX_FIX_ROUNDS, cancelRun, confirmManual, isRunActive, isWorkspaceBusy, latestRecords, previewCommit, resumeRun, short,
 } from '@/lib/orchestrator';
 import { useUI } from '@/lib/store';
 
 const STAGES: Stage[] = ['acceptance', 'architect', 'engineer', 'verify', 'deliver'];
+const EDIT_STAGES: Stage[] = ['engineer', 'verify', 'deliver'];
 
 export const statusColor = (s: string) =>
   s === 'delivered' || s === 'pass' ? 'text-primary' : s === 'failed' || s === 'fail' || s === 'orphan' ? 'text-destructive' : s === 'needs_fix' || s === 'interrupted' || s === 'awaiting_confirmation' ? 'text-warning' : 'text-muted-foreground';
@@ -41,6 +42,7 @@ export function useRunStats(runId?: string) {
 function RunCard({ run }: { run: Run }) {
   const stats = useRunStats(run.id);
   const writable = useUI((s) => s.writable);
+  const busy = useUI(isWorkspaceBusy);
   const active = isRunActive(run.id);
   const [now, setNow] = useState(Date.now());
   const ticking = !run.endedAt && run.wallMs == null;
@@ -50,7 +52,9 @@ function RunCard({ run }: { run: Run }) {
     return () => clearInterval(t);
   }, [ticking]);
   const wall = run.wallMs ?? (run.endedAt ? run.endedAt - run.startedAt : now - run.startedAt);
-  const stageIdx = STAGES.indexOf(run.stage === 'fix' ? 'verify' : run.stage);
+  const codeEdit = run.source === 'code-edit';
+  const stages = codeEdit ? EDIT_STAGES : STAGES;
+  const stageIdx = stages.indexOf(run.stage === 'fix' ? 'verify' : run.stage);
   const done = run.status === 'delivered';
 
   return (
@@ -58,24 +62,25 @@ function RunCard({ run }: { run: Run }) {
       <div className="flex items-center gap-2">
         <span className="font-code text-[12px] font-semibold">v{run.version}</span>
         <span className={`text-[12px] font-semibold ${statusColor(run.status)}`}>● {STATUS_LABEL[run.status]}</span>
+        {codeEdit && <span className="text-[11px] text-muted-foreground">手动修改</span>}
         <span className="ml-auto font-code text-[11px] text-muted-foreground">{run.id}</span>
       </div>
       <div className="mt-2 flex items-center gap-1">
-        {STAGES.map((s, i) => {
+        {stages.map((s, i) => {
           const state = done || i < stageIdx ? 'done' : i === stageIdx ? 'cur' : 'todo';
           return (
             <div key={s} className="flex flex-1 flex-col items-center gap-1">
               <div className={`h-1 w-full rounded-full ${state === 'done' ? 'bg-primary' : state === 'cur' ? (run.status === 'failed' ? 'bg-destructive' : 'bg-warning') : 'bg-accent'}`} style={state === 'cur' && run.status !== 'failed' ? { background: 'hsl(var(--warning))' } : undefined} />
-              <span className={`text-[10.5px] ${state === 'todo' ? 'text-muted-foreground/60' : 'text-muted-foreground'}`}>{STAGE_LABEL[s]}</span>
+              <span className={`text-[10.5px] ${state === 'todo' ? 'text-muted-foreground/60' : 'text-muted-foreground'}`}>{codeEdit && s === 'engineer' ? '代码提交' : STAGE_LABEL[s]}</span>
             </div>
           );
         })}
       </div>
       <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-0.5 text-[11.5px]">
         <span className="text-muted-foreground">修复轮次</span>
-        <span className={run.fixRound ? 'text-warning' : ''}>{run.fixRound}/{MAX_FIX_ROUNDS}{run.stage === 'fix' && run.status !== 'failed' ? ' · 修复中' : ''}</span>
+        <span className={run.fixRound ? 'text-warning' : ''}>{codeEdit ? '手动处理' : `${run.fixRound}/${MAX_FIX_ROUNDS}${run.stage === 'fix' && run.status !== 'failed' ? ' · 修复中' : ''}`}</span>
         <span className="text-muted-foreground">Token</span>
-        <span>{stats?.replay && !stats.tokens ? '录制回放（无调用）' : stats?.tokens ? `${stats.tokens.toLocaleString()}${stats.missing ? `（${stats.missing} 次未返回，未知）` : ''}` : '未知'}</span>
+        <span>{codeEdit ? '0（手动修改）' : stats?.replay && !stats.tokens ? '录制回放（无调用）' : stats?.tokens ? `${stats.tokens.toLocaleString()}${stats.missing ? `（${stats.missing} 次未返回，未知）` : ''}` : '未知'}</span>
         <span className="text-muted-foreground">模型</span>
         <span className="font-code break-all" data-testid="run-models">{stats?.models.length ? stats.models.join('；') : stats?.replay ? '录制回放' : '未知'}</span>
         <span className="text-muted-foreground">成本</span>
@@ -98,7 +103,10 @@ function RunCard({ run }: { run: Run }) {
             <button disabled={!writable} className="inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11.5px] hover:bg-accent disabled:opacity-40" onClick={() => cancelRun(run.id)}><X size={12} />放弃本次</button>
           </>
         )}
-        {(run.failedBranch || (run.headSha && run.status !== 'delivered')) && (
+        {codeEdit && run.status === 'awaiting_confirmation' && (
+          <button disabled={!writable || busy} className="inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11.5px] hover:bg-accent disabled:opacity-40" onClick={() => cancelRun(run.id)}><X size={12} />放弃本次</button>
+        )}
+        {!busy && (run.failedBranch || (run.headSha && run.status !== 'delivered')) && (
           <button className="inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11.5px] hover:bg-accent" onClick={() => previewCommit(run.projectId, run.headSha!, `${run.failedBranch || run.branch} @ ${short(run.headSha)}（失败产物，只读）`)}><RotateCcw size={12} />预览候选/失败产物</button>
         )}
       </div>
@@ -134,7 +142,7 @@ function RecordRow({ r, run }: { r: AcceptanceRecord; run: Run }) {
           {awaiting && (
             <div className="flex gap-1.5 pt-1">
               <button disabled={!writable} className="inline-flex h-7 items-center gap-1 rounded-lg bg-primary px-2 font-semibold text-primary-foreground" onClick={() => confirmManual(run.id, r.criterionId, true, '用户在预览中确认通过')}><Check size={12} />确认通过</button>
-              <button disabled={!writable} className="inline-flex h-7 items-center gap-1 rounded-lg border px-2" onClick={() => { const n = window.prompt('说明不通过的原因（会交给工程师修复）') || ''; confirmManual(run.id, r.criterionId, false, n); }}><X size={12} />不通过</button>
+              <button disabled={!writable} className="inline-flex h-7 items-center gap-1 rounded-lg border px-2" onClick={() => { const n = window.prompt(run.source === 'code-edit' ? '说明不通过的原因' : '说明不通过的原因（会交给工程师修复）'); if (n !== null) confirmManual(run.id, r.criterionId, false, n); }}><X size={12} />不通过</button>
             </div>
           )}
         </div>

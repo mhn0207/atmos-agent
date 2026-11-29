@@ -29,9 +29,22 @@
 - S3 增量开发：在 S1 或 S2 交付的 v1 上，在对话框中描述一个新功能 → 确认方案卡 → 交付 v2。
   通过条件：在「差异」页查看 v1 → v2 的 diff，分别点「预览旧版 / 预览新版」；标为「回归」的标准全部通过。
 
+## 在线编辑与 ZIP 导出
+
+- 在已交付项目打开「代码」，选中 `src/App.tsx` 或应用组件、样式等现有源码，然后点「编辑代码」。可以在文件树中切换文件并累计改动，草稿保留在当前打开的项目中，直到切换项目或刷新页面。入口、依赖清单、平台 AI 客户端和历史快照为只读。
+- 「提交验收」将手动改动保存到候选分支，并运行构建、运行时检查和上一版回归项。通过后自动交付新版本。失败则保留失败分支，可回到当前版本继续编辑草稿。
+- 「导出 ZIP」下载当前查看的 Git 快照，历史快照也可导出。压缩包包含应用源码和本地 Vite 启动配置。解压后运行 `npm install`、`npm run dev`，生产构建使用 `npm run build`。使用平台 AI 的应用需要另外配置模型代理。
+
 ## 自测结论（2026-11-29）
 测试方法：`app/frontend/e2e/run.ts` 是无头自测台，使用真实的编排器、Git（LightningFS）、Dexie、断言 runner、postMessage bridge 和真实模型代理，只把 Sandpack 替换为「esbuild 打包 + 独立 jsdom 窗口」。结果写入 `app/frontend/e2e/results/`。
-运行命令：先用 esbuild 把 `e2e/run.ts` 打包到 `e2e/.out/run.mjs`，然后执行 `node e2e/.out/run.mjs <p2|s2|s1|s13>`。
+在 `app/frontend` 下运行：
+
+```sh
+pnpm exec esbuild e2e/run.ts --bundle --platform=node --format=esm --packages=external --outfile=e2e/.out/run.mjs
+node --import fake-indexeddb/auto e2e/.out/run.mjs v2
+```
+
+其他场景可将 `v2` 替换为 `p2`、`s2`、`dsl`、`s1` 或 `s13`。可设置 `E2E_RESULTS_DIR` 将结果写到自选目录。
 
 | 场景 | 结论 | 证据 |
 |---|---|---|
@@ -103,7 +116,7 @@
 - DSL 中的 reload 并非真实页面重载：它通过卸载并重新挂载 App 来模拟，localStorage 会保留，但模块级变量不会重置。含 reload 步骤的验收记录会自动附上这条限制说明。
 - 生成应用不支持独立后端、数据库、真实登录、跨设备同步和支付。
 - 成本未内置可确认的费率，因此显示为「未知」。
-- V1 只提供只读代码查看；在线编辑、导出 ZIP（V2），圈选修改、GitHub 推送、云端分享（V3）尚未实现。
+- 当前已接入在线编辑与 ZIP 导出。圈选修改、生成应用推送到 GitHub、云端分享属于 V3 计划。
 
 ## GitHub 仓库与版本迭代
 - 目标仓库：https://github.com/mhn0207/atmos-agent （已由用户创建，脚本不会新建仓库）。状态：2026-11-29 已推送 main，远端 sha 为 `c7f6217246e2c46ee64f5b64e3de7b276f5ea71d`，未推送任何 tag，保留了远端 LICENSE 初始提交。之后迭代时重复执行发布命令即可。

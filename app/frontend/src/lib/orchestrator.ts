@@ -9,8 +9,8 @@ import {
   addEvent, addMessage, db, getLlmSettings, uid, type AcceptanceRecord, type Draft, type Run, type RunStatus, type Stage,
 } from './db';
 import { REPLAYS, EXAMPLES } from './examples';
-import { ATOMS_AI_FILE } from './capabilities';
-import { GitWorkspace, appFiles, applyOps, type FileMap } from './gitws';
+import { ATOMS_AI_FILE, isEditableAppFile } from './capabilities';
+import { GitWorkspace, appFiles, applyOps, type FileMap, type FileOp } from './gitws';
 import { LlmError, callWithRetry, usesLocalRelay, type ChatMsg } from './llm';
 import { useUI } from './store';
 import type { PreviewTag } from './preview';
@@ -27,6 +27,21 @@ class ProtocolError extends Error {
 
 const controllers = new Map<string, AbortController>();
 export const isRunActive = (runId: string) => controllers.has(runId);
+let writingWorkspace = false;
+
+export const isWorkspaceBusy = () => writingWorkspace || controllers.size > 0;
+
+async function withWorkspaceWrite<T>(action: () => Promise<T>): Promise<T | undefined> {
+  if (isWorkspaceBusy()) return;
+  writingWorkspace = true;
+  useUI.getState().bumpGit();
+  try {
+    return await action();
+  } finally {
+    writingWorkspace = false;
+    useUI.getState().bumpGit();
+  }
+}
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -142,12 +157,13 @@ export async function deliveredContext(projectId: string) {
   const ws = new GitWorkspace(projectId);
   await ws.init();
   if (!(await ws.hasCommits())) return null;
-  const files = await ws.readTree('main');
+  const sha = await ws.resolve('main');
+  const files = await ws.readTree(sha);
   return {
     files,
     plan: await readJson<PlanSpec>(files, '/.atoms/plan.json'),
     criteria: (await readJson<{ criteria: Criterion[] }>(files, '/.atoms/acceptance.json'))?.criteria || null,
-    sha: await ws.resolve('main'),
+    sha,
   };
 }
 
@@ -231,11 +247,19 @@ export async function saveDraftEdit(projectId: string, plan: PlanSpec) {
 }
 
 export async function confirmDraft(projectId: string) {
-  const d = await db.drafts.get(projectId);
-  if (!d || d.status !== 'draft') return;
-  await db.drafts.put({ ...d, status: 'confirmed', updatedAt: Date.now() });
-  await addMessage({ projectId, role: 'system', kind: 'text', content: `已确认方案卡修订 ${d.revision}，开始执行：产品（验收标准）→ 架构师 → 工程师 → 测试 → 交付。` });
-  return startRun(projectId, d);
+  return withWorkspaceWrite(async () => {
+    const d = await db.drafts.get(projectId);
+    if (!d || d.status !== 'draft') return;
+    const pendingEdit = await db.runs.where('projectId').equals(projectId)
+      .filter((r) => r.source === 'code-edit' && r.status === 'awaiting_confirmation').first();
+    if (pendingEdit) {
+      await addMessage({ projectId, role: 'system', kind: 'error', content: '请先完成或取消代码修改的人工验收。' });
+      return;
+    }
+    await db.drafts.put({ ...d, status: 'confirmed', updatedAt: Date.now() });
+    await addMessage({ projectId, role: 'system', kind: 'text', content: `已确认方案卡修订 ${d.revision}，开始执行：产品（验收标准）→ 架构师 → 工程师 → 测试 → 交付。` });
+    return startRun(projectId, d);
+  });
 }
 
 /** 从内置示例创建项目（录制回放） */
@@ -266,7 +290,7 @@ export async function startExampleFollowUp(projectId: string) {
 /* Run 生命周期                                                        */
 /* ------------------------------------------------------------------ */
 
-export async function startRun(projectId: string, draft: Draft) {
+async function startRun(projectId: string, draft: Draft) {
   const ws = new GitWorkspace(projectId);
   await ws.init();
   const hasMain = await ws.hasCommits();
@@ -283,6 +307,48 @@ export async function startRun(projectId: string, draft: Draft) {
   await addEvent({ projectId, runId: id, type: 'info', agent: '编排器', text: `创建 run ${id}：v${version}，候选分支 ${run.branch}，基于 ${baseSha ? `main@${short(baseSha)}` : '空仓库'}，方案修订 ${draft.revision}` });
   useUI.getState().bumpGit();
   void driveRun(id);
+  return id;
+}
+
+export async function submitCodeEdit(projectId: string, baseSha: string, edits: FileMap) {
+  const id = await withWorkspaceWrite(async () => {
+    const ui = useUI.getState();
+    if (ui.projectId !== projectId || !ui.writable || ui.preview?.editableProjectId !== projectId || ui.preview.tag.sha !== baseSha) {
+      throw new Error('请在可写标签页打开当前版本后再编辑。');
+    }
+    const project = await db.projects.get(projectId);
+    const pending = await db.runs.where('projectId').equals(projectId)
+      .filter((r) => ['awaiting_confirmation', 'interrupted', 'running', 'awaiting_preview', 'needs_fix'].includes(r.status)).first();
+    if (pending) throw new Error('请先完成或放弃项目中尚未结束的运行。');
+
+    const context = await deliveredContext(projectId);
+    if (!project || !context || context.sha !== baseSha) throw new Error('当前版本已变更，请重新打开后再编辑。');
+    const plan = context.plan as (PlanSpec & { revision?: number }) | null;
+    const arch = await readJson<ArchSpec>(context.files, '/.atoms/arch.json');
+    if (!plan || !arch || !context.criteria) throw new Error('当前版本缺少方案、架构或验收记录。');
+    const ops: FileOp[] = Object.entries(edits)
+      .filter(([path, content]) => context.files[path] !== content)
+      .map(([path, content]) => ({ op: 'update', path, content }));
+    if (ops.some(({ path }) => !isEditableAppFile(path))) throw new Error('改动包含只读文件。');
+    if (!ops.length) throw new Error('请先修改至少一个文件。');
+    const errors = validateChangeSet(context.files, ops, applyOps(context.files, ops));
+    if (errors.length) throw new Error(errors.join('\n'));
+
+    const ws = new GitWorkspace(projectId);
+    const version = await nextVersion(ws);
+    const runId = uid('r');
+    const run: Run = {
+      id: runId, projectId, version, kind: 'incremental', baseSha, baseVersion: project.currentVersion,
+      branch: `candidate/v${version}/${runId}`, status: 'running', stage: 'engineer',
+      plan, planRevision: plan.revision ?? 1, arch, criteria: context.criteria.map((criterion) => ({ ...criterion, regression: true })),
+      source: 'code-edit', codeEdits: Object.fromEntries(ops.map(({ path, content }) => [path, content])),
+      goal: '手动修改代码', fixRound: 0, checkpoints: [], startedAt: Date.now(),
+    };
+    await db.runs.add(run);
+    void driveRun(runId);
+    return runId;
+  });
+  if (!id) throw new Error('正在处理另一项运行，请完成后再提交。');
   return id;
 }
 
@@ -316,19 +382,25 @@ export async function restorePreviewToMain(projectId: string) {
   const sha = await ws.resolve('main');
   const files = await ws.readTree(sha);
   const tags = (await ws.tagMap())[sha] || [];
+  showMainPreview(projectId, sha, files, tags);
+}
+
+function showMainPreview(projectId: string, sha: string, files: FileMap, tags: string[]) {
+  if (useUI.getState().projectId !== projectId) return;
   bridge.expect(null);
-  useUI.getState().showPreview({ tag: { runId: 'view', sha, sessionId: uid('s') }, files, label: `main@${short(sha)}${tags.length ? ` (${tags.join(',')})` : ''}`, source: 'view' });
+  useUI.getState().showPreview({ tag: { runId: 'view', sha, sessionId: uid('s') }, files, label: `main@${short(sha)}${tags.length ? ` (${tags.join(',')})` : ''}`, source: 'view', editableProjectId: projectId });
 }
 
 export async function resumeRun(runId: string) {
-  const run = await getRun(runId);
-  if (controllers.has(runId)) return;
-  const ws = new GitWorkspace(run.projectId);
-  const branches = await ws.listBranches();
-  if (!branches.includes(run.branch) && run.baseSha) await ws.setBranch(run.branch, run.baseSha);
-  await addEvent({ projectId: run.projectId, runId, type: 'info', text: `从检查点继续：${run.checkpoints.at(-1)?.note || '起点'}` });
-  await patchRun(runId, { status: 'running', error: undefined });
-  void driveRun(runId);
+  return withWorkspaceWrite(async () => {
+    const run = await getRun(runId);
+    const ws = new GitWorkspace(run.projectId);
+    const branches = await ws.listBranches();
+    if (!branches.includes(run.branch) && run.baseSha) await ws.setBranch(run.branch, run.baseSha);
+    await addEvent({ projectId: run.projectId, runId, type: 'info', text: `从检查点继续：${run.checkpoints.at(-1)?.note || '起点'}` });
+    await patchRun(runId, { status: 'running', error: undefined });
+    void driveRun(runId);
+  });
 }
 
 async function driveRun(runId: string) {
@@ -342,7 +414,7 @@ async function driveRun(runId: string) {
       run = await stageArchitect(run, signal);
       if (run.status === 'awaiting_confirmation') return;
     }
-    if (!run.headSha) run = await stageEngineer(run, signal);
+    if (!run.headSha) run = run.source === 'code-edit' ? await stageCodeEdit(run, signal) : await stageEngineer(run, signal);
     for (;;) {
       ensureActive(signal);
       run = await getRun(runId);
@@ -363,6 +435,7 @@ async function driveRun(runId: string) {
         await addMessage({ projectId: run.projectId, role: 'agent', agent: 'tester', kind: 'text', runId, content: '自动检查全部通过，还有必须人工确认的验收项。请在「验收」面板逐条确认后交付。' });
         return;
       }
+      if (run.source === 'code-edit') return await failRun(run, '手动修改未通过验收，可继续编辑后重新提交');
       if (run.fixRound >= MAX_FIX_ROUNDS) return await failRun(run, `修复预算（${MAX_FIX_ROUNDS} 轮）用尽，验收仍未通过`);
       const round = run.fixRound + 1;
       await patchRun(runId, { status: 'needs_fix', stage: 'fix', fixInProgress: true, fixRound: round, lastEvidence: v.evidence });
@@ -441,6 +514,15 @@ function metaFiles(run: Run, arch: ArchSpec): FileMap {
     '/.atoms/acceptance.json': JSON.stringify({ criteria: run.criteria }, null, 2),
     '/.atoms/arch.json': JSON.stringify(arch, null, 2),
   };
+}
+
+async function stageCodeEdit(run: Run, signal: AbortSignal) {
+  const ws = new GitWorkspace(run.projectId);
+  const base = await ws.readTree(run.baseSha!);
+  const files = { ...base, ...run.codeEdits, ...metaFiles(run, run.arch!) };
+  ensureActive(signal);
+  const sha = await ws.commitSnapshot(run.branch, run.baseSha, files, `feat(v${run.version}): 手动修改代码 [run:${run.id}]`);
+  return checkpoint(run, 'engineer', `手动修改已提交 ${short(sha)}`, { headSha: sha, candidateSha: sha, codeEdits: undefined, stage: 'verify' });
 }
 
 /** 解析 + 校验 + 一次协议重试；返回完整的下一版文件快照 */
@@ -597,6 +679,10 @@ async function stageVerify(run: Run, signal: AbortSignal): Promise<VerifyOutcome
 }
 
 export async function confirmManual(runId: string, criterionId: string, pass: boolean, note: string) {
+  return withWorkspaceWrite(() => recordManualConfirmation(runId, criterionId, pass, note));
+}
+
+async function recordManualConfirmation(runId: string, criterionId: string, pass: boolean, note: string) {
   const run = await getRun(runId);
   const sha = run.lastVerifiedSha || run.headSha!;
   const c = run.criteria?.find((x) => x.id === criterionId);
@@ -605,6 +691,7 @@ export async function confirmManual(runId: string, criterionId: string, pass: bo
   await addEvent({ projectId: run.projectId, runId, type: 'verify', text: `人工验收 ${criterionId}：${pass ? '通过' : '不通过'}` });
   if (run.status !== 'awaiting_confirmation' || run.stage !== 'verify') return;
   if (!pass) {
+    if (run.source === 'code-edit') return failRun(run, '手动修改未通过人工验收，可继续编辑后重新提交');
     if (run.fixRound >= MAX_FIX_ROUNDS) return failRun(run, '人工验收不通过，且修复预算已用尽');
     await patchRun(runId, { fixInProgress: true, fixRound: run.fixRound + 1, status: 'needs_fix', stage: 'fix', lastEvidence: `[${criterionId}] ${c.title}（人工验收不通过）\n用户说明：${note || '无'}` });
     void driveRun(runId);
@@ -628,11 +715,13 @@ async function deliver(run: Run) {
   const calls = await db.calls.where('runId').equals(run.id).toArray();
   const report = {
     runId: run.id, version: `v${run.version}`, commitSha: sha, planRevision: run.planRevision, fixRounds: run.fixRound,
+    source: run.source,
     records: latest.map(({ id, projectId, ...r }) => r),
     unverifiedOptional: latest.filter((r) => r.verdict === 'unverified' && !r.required).map((r) => r.criterionId),
     calls: calls.map((c) => ({ stage: c.stage, agent: c.agent, provider: c.servedBy ?? null, model: c.model, upstreamModel: c.upstreamModel ?? null, requestId: c.requestId, usage: c.usage, ttftMs: c.ttftMs, durationMs: c.durationMs, ok: c.ok })),
   };
-  const reportSha = await ws.commitSnapshot(run.branch, run.branch, { ...files, [`/.atoms/reports/${run.id}.json`]: JSON.stringify(report, null, 2) }, `chore(v${run.version}): 验收报告 [run:${run.id}]`);
+  const deliveredFiles = { ...files, [`/.atoms/reports/${run.id}.json`]: JSON.stringify(report, null, 2) };
+  const reportSha = await ws.commitSnapshot(run.branch, run.branch, deliveredFiles, `chore(v${run.version}): 验收报告 [run:${run.id}]`);
   await ws.fastForwardMain(reportSha);
   await ws.tag(`v${run.version}`, reportSha);
   await ws.deleteBranch(run.branch);
@@ -645,9 +734,10 @@ async function deliver(run: Run) {
   await addEvent({ projectId: run.projectId, runId: run.id, type: 'deliver', text: `main 快进到 ${short(reportSha)}，打 tag v${run.version}` });
   await addMessage({
     projectId: run.projectId, role: 'agent', agent: 'orchestrator', kind: 'summary', runId: run.id,
-    content: `v${run.version} 已交付 · commit ${short(reportSha)}\n验收：${latest.filter((r) => r.verdict === 'pass').length}/${latest.length} 通过${report.unverifiedOptional.length ? `（可选人工项未验证：${report.unverifiedOptional.join('、')}）` : ''}；修复 ${run.fixRound} 轮\n用量：${tokens ? `${tokens.toLocaleString()} tokens` : '未知'}${unknown && tokens ? '（部分调用未返回 usage）' : ''}；耗时 ${(wallMs / 1000).toFixed(1)}s\n模型：${models.join('、') || '未知'}`,
+    content: `v${run.version} 已交付 · commit ${short(reportSha)}\n验收：${latest.filter((r) => r.verdict === 'pass').length}/${latest.length} 通过${report.unverifiedOptional.length ? `（可选人工项未验证：${report.unverifiedOptional.join('、')}）` : ''}；修复 ${run.fixRound} 轮\n用量：${run.source === 'code-edit' ? '0 tokens（手动修改）' : tokens ? `${tokens.toLocaleString()} tokens` : '未知'}${unknown && tokens ? '（部分调用未返回 usage）' : ''}；耗时 ${(wallMs / 1000).toFixed(1)}s\n模型：${run.source === 'code-edit' ? '未调用' : models.join('、') || '未知'}`,
   });
   bridge.expect(null);
+  showMainPreview(run.projectId, reportSha, deliveredFiles, [`v${run.version}`]);
   useUI.getState().bumpGit();
 }
 
@@ -740,8 +830,10 @@ export async function reconcileProject(projectId: string) {
 /* ------------------------------------------------------------------ */
 
 export async function previewCommit(projectId: string, sha: string, label: string) {
+  if (isWorkspaceBusy()) return;
   const ws = new GitWorkspace(projectId);
   const files = await ws.readTree(sha);
+  if (isWorkspaceBusy() || useUI.getState().projectId !== projectId) return;
   bridge.expect(null);
   useUI.getState().showPreview({ tag: { runId: 'view', sha, sessionId: uid('s') }, files, label, source: 'view' });
   useUI.getState().setRightTab('preview');
@@ -756,6 +848,10 @@ export async function branchFrom(projectId: string, sha: string, name: string) {
 }
 
 export async function restoreMain(projectId: string, sha: string, label: string) {
+  return withWorkspaceWrite(() => restoreMainSnapshot(projectId, sha, label));
+}
+
+async function restoreMainSnapshot(projectId: string, sha: string, label: string) {
   const ws = new GitWorkspace(projectId);
   const newSha = await ws.restoreMainTo(sha, `revert(main): 恢复到 ${label} (${short(sha)}) [manual]`);
   await db.projects.update(projectId, { mainNote: `main 已恢复到 ${label}（新提交 ${short(newSha)}）`, updatedAt: Date.now() });

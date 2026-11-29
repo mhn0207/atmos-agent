@@ -1,5 +1,7 @@
 import { DEPENDENCY_WHITELIST } from './capabilities';
 import { appFiles, type FileMap } from './gitws';
+import { SELECTION_RUNNER_SOURCE } from './selection-runner';
+import { instrumentSelection } from './visual-edit';
 
 /** DSL 步骤：测试 Agent 生成，runner 在 Sandpack iframe 内执行 */
 export type DslStep =
@@ -189,14 +191,15 @@ export function appDependencies(app: FileMap) {
 }
 
 /** 把仓库快照转换为 Sandpack 文件；用平台入口挂载 App，不改动生成代码 */
-export function toSandpack(files: FileMap, tag: PreviewTag, llmEndpoint: string) {
+export function toSandpack(files: FileMap, tag: PreviewTag, llmEndpoint: string, selectable = false) {
   const app = appFiles(files);
   const sp: Record<string, string> = {};
   for (const [p, c] of Object.entries(app)) if (p !== '/package.json' && p !== '/index.html') sp[p] = c;
   const dependencies = appDependencies(app);
-  sp['/__atoms__/runner.tsx'] = RUNNER_SOURCE(tag, llmEndpoint);
+  const selectionSites = selectable ? instrumentSelection(app, sp) : null;
+  sp['/__atoms__/runner.tsx'] = RUNNER_SOURCE(tag, llmEndpoint) + (selectionSites?.size ? SELECTION_RUNNER_SOURCE : '');
   const css = app['/src/styles.css'] ? `import '../src/styles.css';\n` : '';
   sp['/__atoms__/entry.tsx'] = `import { installRunner } from './runner';\n${css}import App from '../src/App';\ninstallRunner(App);\n`;
   sp['/public/index.html'] = '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" /><title>Atoms App</title></head><body><div id="root"></div></body></html>';
-  return { files: sp, dependencies, entry: '/__atoms__/entry.tsx' };
+  return { files: sp, dependencies, entry: '/__atoms__/entry.tsx', selectionSites };
 }

@@ -1,7 +1,7 @@
 /**
  * 无头自测台：真实的编排器 / Git(LightningFS) / Dexie / ChangeSet / runner / bridge 代码 +
- * 真实同源模型代理；仅把 Sandpack 替换为「esbuild 打包 + 独立 jsdom 窗口」的预览替身。
- * 用法：node --import fake-indexeddb/auto e2e/.out/run.mjs <p2|s2|s1|s13|dsl|v2|all>
+ * 在 esbuild + jsdom 预览替身中执行；s1/s13 使用真实模型代理，v3 使用流式模型替身。
+ * 用法：node --import fake-indexeddb/auto e2e/.out/run.mjs <p2|s2|s1|s13|dsl|v2|v3|all>
  */
 import 'fake-indexeddb/auto';
 import fs from 'node:fs';
@@ -32,7 +32,7 @@ def('fetch', (u: any, init?: any) => nodeFetch(typeof u === 'string' && u.starts
 const log: string[] = [];
 const say = (s: string) => { const line = `[${new Date().toISOString().slice(11, 19)}] ${s}`; log.push(line); console.log(line); };
 
-const { bridge } = await import('../src/lib/bridge');
+const { bridge, selectionMessage } = await import('../src/lib/bridge');
 const { useUI } = await import('../src/lib/store');
 const { toSandpack } = await import('../src/lib/preview');
 const { db, saveLlmSettings, DEFAULT_SETTINGS } = await import('../src/lib/db');
@@ -47,8 +47,8 @@ const { exportAppZip } = await import('../src/lib/export-app');
 interface Mounted { buildError?: string; runtime: Promise<any>; win?: any; appChat: any[] }
 let current: JSDOM | null = null;
 
-async function mountPreview(files: Record<string, string>, tag: { runId: string; sha: string; sessionId: string }, forward: boolean): Promise<Mounted> {
-  const sp = toSandpack(files, tag, ORIGIN + '/api/v1/llm/app-chat');
+async function mountPreview(files: Record<string, string>, tag: { runId: string; sha: string; sessionId: string }, forward: boolean, selectable = false): Promise<Mounted> {
+  const sp = toSandpack(files, tag, ORIGIN + '/api/v1/llm/app-chat', selectable);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'atoms-pv-'));
   for (const [p, c] of Object.entries(sp.files)) {
     const f = path.join(dir, p);
@@ -427,11 +427,110 @@ async function v2() {
   results.v2 = out;
 }
 
+async function v3() {
+  say('== Release V3：圈选源码定位、范围约束、候选预览与回归保护 ==');
+  const out: ReturnType<typeof check>[] = [];
+  const pid = await orch.createExampleProject('todo');
+  useUI.getState().setProject(pid);
+  await orch.confirmDraft(pid);
+  const v1 = await waitRun(pid, terminal, 120000, 1);
+  if (v1.status !== 'delivered') throw new Error('待办示例未交付');
+  const ws = new GitWorkspace(pid);
+  const appPath = '/src/App.tsx';
+  const base = await ws.readTree('v1');
+  const { tag } = useUI.getState().preview!;
+  const { win } = await mountPreview(base, tag, false, true);
+  await sleep(250);
+  const heading = win.document.querySelector('h1');
+  const add = win.document.querySelector('[data-testid="add-btn"]');
+  let pick: MessageEvent | undefined;
+  let appClick = false;
+  add.addEventListener('click', () => { appClick = true; });
+  win.addEventListener('message', (event: MessageEvent) => {
+    if (event.data?.source === 'atoms-selection' && event.data.kind === 'picked') {
+      pick = new win.MessageEvent('message', { source: win, data: event.data });
+    }
+  });
+  win.dispatchEvent(new win.MessageEvent('message', {
+    source: win, data: { source: 'atoms-host', kind: 'selection-mode', ...tag, request: 'test-pick' },
+  }));
+  const clickAdd = () => add.dispatchEvent(new win.MouseEvent('click', { bubbles: true, cancelable: true }));
+  clickAdd();
+  await sleep(30);
+  const buttonPick = pick && selectionMessage(pick, win, tag);
+  out.push(check('选中组件文件内的按钮时拦截应用点击', buttonPick?.kind === 'picked'
+    && buttonPick.id?.startsWith('/src/components/TodoInput.tsx:') === true && !appClick
+    && selectionMessage(pick!, host.window as unknown as Window, tag) === null
+    && selectionMessage(pick!, win, { ...tag, sessionId: 'expired' }) === null,
+  JSON.stringify(buttonPick)));
+  clickAdd();
+  out.push(check('退出圈选后恢复应用点击', appClick, '点击监听器已触发'));
+
+  const selectionId = heading.getAttribute('data-atoms-source');
+  if (!selectionId) throw new Error('标题缺少源码标记');
+  await orch.restorePreviewToMain(pid);
+  const stale = await orch.submitVisualEdit(pid, tag, selectionId, '旧预览不能提交').catch((e: Error) => e.message);
+  out.push(check('拒绝旧会话的选区', stale.includes('重新圈选'), stale));
+
+  const promptHistory: string[][] = [];
+  const changed = base[appPath].replace('<h1>待办清单</h1>', '<h1>我的今日待办</h1>');
+  const broken = changed.replace('data-testid="todo-list"', 'data-testid="changed-list"').replace('我的今日待办', '候选标题');
+  const changeSet = (path: string, content: string) => `<file op="update" path="${path}">\n${content}\n</file>\n<summary>更新圈选处</summary>`;
+  const previousFetch = g.fetch;
+  def('fetch', async (url: string, init: RequestInit) => {
+    if (url !== 'https://model.example/v1/chat/completions') return previousFetch(url, init);
+    const messages = JSON.parse(String(init.body)).messages as { content: string }[];
+    promptHistory.push(messages.map((message) => message.content));
+    // First reply targets a valid file outside the selection scope. The retry updates the selected file.
+    const responses = [changeSet('/src/lib/storage.ts', base['/src/lib/storage.ts'] + '\nexport const unrelated = true;'),
+      changeSet(appPath, changed), changeSet(appPath, broken)];
+    const body = JSON.stringify({ model: 'visual-edit-mock', choices: [{ delta: { content: responses[promptHistory.length - 1] } }] });
+    return new Response(`data: ${body}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } });
+  });
+  try {
+    await saveLlmSettings({ ...DEFAULT_SETTINGS, provider: 'custom', custom: { baseUrl: 'https://model.example/v1', model: 'visual-edit-mock', apiKey: 'stub' } });
+    const id = await orch.submitVisualEdit(pid, useUI.getState().preview!.tag, selectionId, '把标题改成「我的今日待办」');
+    const v2 = await waitRun(pid, terminal, 120000, 2);
+    if (v2.id !== id || v2.status !== 'delivered') throw new Error('圈选修改未交付');
+    const main = await ws.readTree('v2');
+    const prompt = promptHistory[0]?.join('\n') ?? '';
+    out.push(check('模型收到源码位置与关联样式，越界更新重试后才提交', prompt.includes(`${appPath} 第`)
+      && prompt.includes('<existing path="/src/styles.css">') && !prompt.includes('<existing path="/src/lib/storage.ts">')
+      && promptHistory[1]?.at(-1)?.includes('圈选修改不能进行 update /src/lib/storage.ts') === true
+      && main['/src/lib/storage.ts'] === base['/src/lib/storage.ts'] && !main[appPath].includes('data-atoms-source'),
+    `模型请求 ${promptHistory.length} 次，预览标记未写入 Git`));
+    const v2Preview = await mountPreview(main, useUI.getState().preview!.tag, false);
+    await sleep(250);
+    out.push(check('选区改动可预览，3 条旧版回归通过后更新 main', v2Preview.win.document.querySelector('h1')?.textContent === '我的今日待办'
+      && await ws.resolve('main') === v2.deliveredSha && (await recordsOf(id)).filter((r) => r.regression && r.verdict === 'pass').length === 3,
+    `main=${short(v2.deliveredSha)}`));
+
+    const nextTag = useUI.getState().preview!.tag;
+    const sites = toSandpack(main, nextTag, ORIGIN + '/api/v1/llm/app-chat', true).selectionSites;
+    const nextId = [...sites!.values()].find((site) => site.tag === 'h1')!.id;
+    const failId = await orch.submitVisualEdit(pid, nextTag, nextId, '改成「候选标题」');
+    const failed = await waitRun(pid, terminal, 120000, 3);
+    if (!failed.failedBranch || failed.id !== failId || failed.status !== 'failed') throw new Error('缺少预期的失败分支');
+    const failedFiles = await ws.readTree(failed.failedBranch);
+    const failedPreview = await mountPreview(failedFiles, { runId: 'view', sha: failed.headSha!, sessionId: 'failed-visual-edit' }, false);
+    await sleep(250);
+    out.push(check('回归失败保留可渲染候选，预览自动回到已交付 main', failedPreview.win.document.querySelector('h1')?.textContent === '候选标题'
+      && (await recordsOf(failId)).some((r) => r.regression && r.verdict === 'fail')
+      && await ws.resolve('main') === v2.deliveredSha && useUI.getState().preview?.tag.sha === v2.deliveredSha
+      && !((await ws.listTags()).includes('v3')),
+    `${failed.failedBranch}；main=${short(v2.deliveredSha)}`));
+  } finally {
+    def('fetch', previousFetch);
+  }
+  results.v3 = out;
+}
+
 const mode = process.argv[2] || 'all';
 let crashed = false;
 try {
   if (mode === 'dsl') await dsl();
   if (mode === 'v2') await v2();
+  if (mode === 'v3') await v3();
   if (mode === 'p2' || mode === 'all') await p2();
   if (mode === 's2' || mode === 'all') await s2();
   if (mode === 's1' || mode === 's13' || mode === 'all') {

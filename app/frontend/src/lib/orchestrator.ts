@@ -14,6 +14,7 @@ import { GitWorkspace, appFiles, applyOps, type FileMap, type FileOp } from './g
 import { LlmError, callWithRetry, usesLocalRelay, type ChatMsg } from './llm';
 import { useUI } from './store';
 import type { PreviewTag } from './preview';
+import { selectionContext } from './visual-edit';
 
 export const MAX_FIX_ROUNDS = 3;
 export const RELOAD_LIMITATION = '｜限制：reload 通过卸载并重新挂载 App 模拟刷新，localStorage 保留，但模块级变量不会重置，并非真实页面重载';
@@ -251,9 +252,9 @@ export async function confirmDraft(projectId: string) {
     const d = await db.drafts.get(projectId);
     if (!d || d.status !== 'draft') return;
     const pendingEdit = await db.runs.where('projectId').equals(projectId)
-      .filter((r) => r.source === 'code-edit' && r.status === 'awaiting_confirmation').first();
+      .filter((r) => !!r.source && r.status === 'awaiting_confirmation').first();
     if (pendingEdit) {
-      await addMessage({ projectId, role: 'system', kind: 'error', content: '请先完成或取消代码修改的人工验收。' });
+      await addMessage({ projectId, role: 'system', kind: 'error', content: '请先完成或取消当前修改的人工验收。' });
       return;
     }
     await db.drafts.put({ ...d, status: 'confirmed', updatedAt: Date.now() });
@@ -311,10 +312,27 @@ async function startRun(projectId: string, draft: Draft) {
 }
 
 export async function submitCodeEdit(projectId: string, baseSha: string, edits: FileMap) {
+  return submitSnapshotEdit(projectId, baseSha, { source: 'code-edit', edits });
+}
+
+export async function submitVisualEdit(projectId: string, tag: PreviewTag, selectionId: string, instruction: string) {
+  const goal = instruction.trim();
+  if (!goal) throw new Error('请填写希望如何修改选中的元素。');
+  return submitSnapshotEdit(projectId, tag.sha, { source: 'visual-edit', sessionId: tag.sessionId, selectionId, goal });
+}
+
+type SnapshotEdit =
+  | { source: 'code-edit'; edits: FileMap }
+  | { source: 'visual-edit'; sessionId: string; selectionId: string; goal: string };
+
+async function submitSnapshotEdit(projectId: string, baseSha: string, edit: SnapshotEdit) {
   const id = await withWorkspaceWrite(async () => {
     const ui = useUI.getState();
     if (ui.projectId !== projectId || !ui.writable || ui.preview?.editableProjectId !== projectId || ui.preview.tag.sha !== baseSha) {
       throw new Error('请在可写标签页打开当前版本后再编辑。');
+    }
+    if (edit.source === 'visual-edit' && ui.preview.tag.sessionId !== edit.sessionId) {
+      throw new Error('预览已切换，请在当前版本重新圈选。');
     }
     const project = await db.projects.get(projectId);
     const pending = await db.runs.where('projectId').equals(projectId)
@@ -326,13 +344,19 @@ export async function submitCodeEdit(projectId: string, baseSha: string, edits: 
     const plan = context.plan as (PlanSpec & { revision?: number }) | null;
     const arch = await readJson<ArchSpec>(context.files, '/.atoms/arch.json');
     if (!plan || !arch || !context.criteria) throw new Error('当前版本缺少方案、架构或验收记录。');
-    const ops: FileOp[] = Object.entries(edits)
-      .filter(([path, content]) => context.files[path] !== content)
-      .map(([path, content]) => ({ op: 'update', path, content }));
-    if (ops.some(({ path }) => !isEditableAppFile(path))) throw new Error('改动包含只读文件。');
-    if (!ops.length) throw new Error('请先修改至少一个文件。');
-    const errors = validateChangeSet(context.files, ops, applyOps(context.files, ops));
-    if (errors.length) throw new Error(errors.join('\n'));
+    let codeEdits: FileMap | undefined;
+    if (edit.source === 'code-edit') {
+      const ops: FileOp[] = Object.entries(edit.edits)
+        .filter(([path, content]) => context.files[path] !== content)
+        .map(([path, content]) => ({ op: 'update', path, content }));
+      if (ops.some(({ path }) => !isEditableAppFile(path))) throw new Error('改动包含只读文件。');
+      if (!ops.length) throw new Error('请先修改至少一个文件。');
+      const errors = validateChangeSet(context.files, ops, applyOps(context.files, ops));
+      if (errors.length) throw new Error(errors.join('\n'));
+      codeEdits = Object.fromEntries(ops.map(({ path, content }) => [path, content]));
+    } else {
+      selectionContext(context.files, edit.selectionId);
+    }
 
     const ws = new GitWorkspace(projectId);
     const version = await nextVersion(ws);
@@ -341,8 +365,8 @@ export async function submitCodeEdit(projectId: string, baseSha: string, edits: 
       id: runId, projectId, version, kind: 'incremental', baseSha, baseVersion: project.currentVersion,
       branch: `candidate/v${version}/${runId}`, status: 'running', stage: 'engineer',
       plan, planRevision: plan.revision ?? 1, arch, criteria: context.criteria.map((criterion) => ({ ...criterion, regression: true })),
-      source: 'code-edit', codeEdits: Object.fromEntries(ops.map(({ path, content }) => [path, content])),
-      goal: '手动修改代码', fixRound: 0, checkpoints: [], startedAt: Date.now(),
+      source: edit.source, codeEdits, selectionId: edit.source === 'visual-edit' ? edit.selectionId : undefined,
+      goal: edit.source === 'visual-edit' ? edit.goal : '手动修改代码', fixRound: 0, checkpoints: [], startedAt: Date.now(),
     };
     await db.runs.add(run);
     void driveRun(runId);
@@ -396,6 +420,10 @@ export async function resumeRun(runId: string) {
     const run = await getRun(runId);
     const ws = new GitWorkspace(run.projectId);
     const branches = await ws.listBranches();
+    if (run.source === 'visual-edit' && await ws.resolve('main') !== run.baseSha) {
+      await failRun(run, '当前版本已变更，请在当前版本重新圈选');
+      return;
+    }
     if (!branches.includes(run.branch) && run.baseSha) await ws.setBranch(run.branch, run.baseSha);
     await addEvent({ projectId: run.projectId, runId, type: 'info', text: `从检查点继续：${run.checkpoints.at(-1)?.note || '起点'}` });
     await patchRun(runId, { status: 'running', error: undefined });
@@ -436,6 +464,7 @@ async function driveRun(runId: string) {
         return;
       }
       if (run.source === 'code-edit') return await failRun(run, '手动修改未通过验收，可继续编辑后重新提交');
+      if (run.source === 'visual-edit') return await failRun(run, '圈选修改未通过验收，可重新圈选后再试');
       if (run.fixRound >= MAX_FIX_ROUNDS) return await failRun(run, `修复预算（${MAX_FIX_ROUNDS} 轮）用尽，验收仍未通过`);
       const round = run.fixRound + 1;
       await patchRun(runId, { status: 'needs_fix', stage: 'fix', fixInProgress: true, fixRound: round, lastEvidence: v.evidence });
@@ -526,13 +555,23 @@ async function stageCodeEdit(run: Run, signal: AbortSignal) {
 }
 
 /** 解析 + 校验 + 一次协议重试；返回完整的下一版文件快照 */
-async function produceChangeSet(run: Run, base: FileMap, messages: ChatMsg[], stage: 'engineer' | 'fix', signal: AbortSignal, replayText?: string) {
+async function produceChangeSet(run: Run, base: FileMap, messages: ChatMsg[], stage: 'engineer' | 'fix', signal: AbortSignal,
+  { replayText, allowedUpdates }: { replayText?: string; allowedUpdates?: FileMap } = {},
+) {
   const ctx: CallCtx = { projectId: run.projectId, runId: run.id, stage, agent: '工程师', signal, replayText };
   let text = await agentCall(ctx, messages, 16000);
   for (let attempt = 0; ; attempt++) {
     const parsed = parseChangeSet(text);
     const next = applyOps(base, parsed.ops);
     const errors = validateChangeSet(base, parsed.ops, next);
+    if (allowedUpdates) {
+      for (const op of parsed.ops) {
+        if (op.op !== 'update' || !Object.prototype.hasOwnProperty.call(allowedUpdates, op.path)) errors.push(`圈选修改不能进行 ${op.op} ${op.path}`);
+      }
+      if (!Object.keys(allowedUpdates).some((path) => next[path]?.trimEnd() !== base[path].trimEnd())) {
+        errors.push('圈选修改没有实际变更');
+      }
+    }
     if (parsed.openBlock) errors.push(`文件块未闭合：${parsed.openBlock}（输出可能被截断）`);
     if (!errors.length) return { parsed, next };
     await addEvent({ projectId: run.projectId, runId: run.id, type: 'retry', agent: '工程师', text: `ChangeSet 校验失败（${errors.length} 项），整体不写入：${errors.slice(0, 3).join('；')}` });
@@ -544,14 +583,19 @@ async function produceChangeSet(run: Run, base: FileMap, messages: ChatMsg[], st
 async function stageEngineer(run: Run, signal: AbortSignal) {
   run = await patchRun(run.id, { stage: 'engineer' });
   const ws = new GitWorkspace(run.projectId);
-  const base: FileMap = { ...(run.baseSha ? await ws.readTree(run.baseSha) : {}), '/src/lib/atomsAi.ts': ATOMS_AI_FILE };
+  const snapshot = run.baseSha ? await ws.readTree(run.baseSha) : {};
+  const selection = run.source === 'visual-edit' ? selectionContext(snapshot, run.selectionId ?? '') : null;
+  const base: FileMap = selection ? snapshot : { ...snapshot, '/src/lib/atomsAi.ts': ATOMS_AI_FILE };
+  const task = selection
+    ? visualEditTask(run.goal, selection, run.criteria!)
+    : engineerTask(run.plan, run.criteria!, run.arch!, run.baseSha ? base : null, run.goal);
   const replay = run.replay ? REPLAYS[run.replay]?.engineer : undefined;
   let result;
   try {
     result = await produceChangeSet(run, base, [
       { role: 'system', content: engineerPrompt() },
-      { role: 'user', content: engineerTask(run.plan, run.criteria!, run.arch!, run.baseSha ? base : null, run.goal) },
-    ], 'engineer', signal, replay);
+      { role: 'user', content: task },
+    ], 'engineer', signal, { replayText: replay, allowedUpdates: selection?.sources });
   } catch (e) {
     if (e instanceof ProtocolError) throw new LlmError('server', `工程师输出两次未通过协议校验：${e.errors.slice(0, 3).join('；')}`);
     throw e;
@@ -559,13 +603,26 @@ async function stageEngineer(run: Run, signal: AbortSignal) {
   ensureActive(signal);
   const files = { ...result.next, ...metaFiles(run, run.arch!) };
   const msg = `feat(v${run.version}): ${result.parsed.summary || '生成应用'} [run:${run.id}]`;
-  const sha = await ws.commitSnapshot(run.branch, run.baseSha ? run.branch : null, files, msg);
+  const parent = run.baseSha && !selection ? run.branch : run.baseSha;
+  const sha = await ws.commitSnapshot(run.branch, parent, files, msg);
   const counts = { create: 0, update: 0, delete: 0 } as Record<string, number>;
   result.parsed.ops.forEach((o) => counts[o.op]++);
   await addEvent({ projectId: run.projectId, runId: run.id, type: 'commit', agent: '工程师', text: `提交 ${short(sha)} 到 ${run.branch}：新增 ${counts.create}、修改 ${counts.update}、删除 ${counts.delete} 个文件` });
   await addMessage({ projectId: run.projectId, role: 'agent', agent: 'engineer', kind: 'text', runId: run.id, content: `${result.parsed.summary || '代码已生成'}（${result.parsed.ops.length} 个文件变更，commit ${short(sha)}）` });
   useUI.getState().bumpGit();
   return checkpoint(run, 'engineer', `代码已提交 ${short(sha)}`, { headSha: sha, candidateSha: sha, stage: 'verify' });
+}
+
+function visualEditTask(goal: string, { site, sources }: ReturnType<typeof selectionContext>, criteria: Criterion[]) {
+  const files = Object.entries(sources).map(([path, content]) => `<existing path="${path}">\n${content}\n</existing>`).join('\n');
+  return [
+    `圈选修改要求：${goal}`,
+    `定位：${site.path} 第 ${site.line} 行第 ${site.column} 列的 <${site.tag}>。`,
+    '仅做与圈选目标相关的最小变更。循环或共用组件内的选区可能对应多个渲染实例，按用户要求处理。',
+    '只可对下面提供的文件输出 op="update" 和完整文件内容。保持无关行为、现有数据和用于回归的定位属性，不添加预览标记。',
+    `旧版回归标准：${JSON.stringify(criteria)}`,
+    files,
+  ].join('\n\n');
 }
 
 async function stageFix(run: Run, signal: AbortSignal): Promise<boolean> {
@@ -578,7 +635,7 @@ async function stageFix(run: Run, signal: AbortSignal): Promise<boolean> {
     const result = await produceChangeSet(run, base, [
       { role: 'system', content: engineerPrompt() },
       { role: 'user', content: fixTask(run.fixRound, run.lastEvidence || '', base, run.criteria!) },
-    ], 'fix', signal, replay);
+    ], 'fix', signal, { replayText: replay });
     ensureActive(signal);
     const msg = `fix(v${run.version}): ${result.parsed.summary || '修复验收问题'}（第 ${run.fixRound}/${MAX_FIX_ROUNDS} 轮）[run:${run.id}]`;
     const sha = await ws.commitSnapshot(run.branch, run.branch, { ...result.next, ...metaFiles(run, run.arch!) }, msg);
@@ -692,6 +749,7 @@ async function recordManualConfirmation(runId: string, criterionId: string, pass
   if (run.status !== 'awaiting_confirmation' || run.stage !== 'verify') return;
   if (!pass) {
     if (run.source === 'code-edit') return failRun(run, '手动修改未通过人工验收，可继续编辑后重新提交');
+    if (run.source === 'visual-edit') return failRun(run, '圈选修改未通过人工验收，可重新圈选后再试');
     if (run.fixRound >= MAX_FIX_ROUNDS) return failRun(run, '人工验收不通过，且修复预算已用尽');
     await patchRun(runId, { fixInProgress: true, fixRound: run.fixRound + 1, status: 'needs_fix', stage: 'fix', lastEvidence: `[${criterionId}] ${c.title}（人工验收不通过）\n用户说明：${note || '无'}` });
     void driveRun(runId);
@@ -746,14 +804,15 @@ async function failRun(run: Run, reason: string) {
   const failedBranch = `failed/v${run.version}/${run.id}`;
   if (run.headSha) {
     await ws.setBranch(failedBranch, run.headSha);
-    await ws.deleteBranch(run.branch);
   }
+  await ws.deleteBranch(run.branch);
   await patchRun(run.id, { status: 'failed', error: reason, failedBranch: run.headSha ? failedBranch : undefined, endedAt: Date.now(), wallMs: Date.now() - run.startedAt });
   const project = await db.projects.get(run.projectId);
-  await addEvent({ projectId: run.projectId, runId: run.id, type: 'error', text: `交付失败：${reason}；候选转为 ${failedBranch}，main 保持不变` });
+  const artifact = run.headSha ? `候选转为 ${failedBranch}，可在 Git 面板预览。` : '';
+  await addEvent({ projectId: run.projectId, runId: run.id, type: 'error', text: `交付失败：${reason}；${artifact}main 保持不变` });
   await addMessage({
     projectId: run.projectId, role: 'agent', agent: 'orchestrator', kind: 'error', runId: run.id,
-    content: `v${run.version} 未交付：${reason}。\n失败产物与每轮证据保留在分支 ${failedBranch}，可在 Git 面板预览。${project?.currentVersion ? `当前可用版本仍为 v${project.currentVersion}。` : '暂无可用版本，可查看失败产物或修改方案后重试。'}`,
+    content: `v${run.version} 未交付：${reason}。\n${artifact}${project?.currentVersion ? `当前可用版本仍为 v${project.currentVersion}。` : '暂无可用版本，可修改方案后重试。'}`,
   });
   await restorePreviewToMain(run.projectId);
   useUI.getState().bumpGit();

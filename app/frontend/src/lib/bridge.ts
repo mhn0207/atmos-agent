@@ -85,3 +85,22 @@ class PreviewBridge {
 }
 
 export const bridge = new PreviewBridge();
+
+type SelectionMessage =
+  | { kind: 'ready' }
+  | { kind: 'picked'; request: string; id: string | null };
+
+export function selectionMessage(event: MessageEvent, frame: Window | null, tag: PreviewTag): SelectionMessage | null {
+  const d = event.data;
+  if (!frame || event.source !== frame || d?.source !== 'atoms-selection'
+    || d.runId !== tag.runId || d.sha !== tag.sha || d.sessionId !== tag.sessionId) return null;
+  if (d.kind === 'ready') return { kind: 'ready' };
+  if (d.kind === 'picked' && typeof d.request === 'string' && (d.id === null || typeof d.id === 'string')) {
+    return { kind: 'picked', request: d.request, id: d.id };
+  }
+  return null;
+}
+
+export function setSelectionMode(frame: Window, tag: PreviewTag, request: string | null) {
+  frame.postMessage({ source: 'atoms-host', kind: 'selection-mode', ...tag, request }, '*');
+}

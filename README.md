@@ -35,8 +35,24 @@
 - 「提交验收」将手动改动保存到候选分支，并运行构建、运行时检查和上一版回归项。通过后自动交付新版本。失败则保留失败分支，可回到当前版本继续编辑草稿。
 - 「导出 ZIP」下载当前查看的 Git 快照，历史快照也可导出。压缩包包含应用源码和本地 Vite 启动配置。解压后运行 `npm install`、`npm run dev`，生产构建使用 `npm run build`。使用平台 AI 的应用需要另外配置模型代理。
 
+## 预览圈选修改（V3）
+
+1. 在可写标签页打开项目当前已交付版本，切到「预览」，等右上角的「圈选修改」可用。
+2. 点「圈选修改」，把鼠标移到想改的元素上，再点击蓝框。表单会显示 JSX 文件、行列和标签。填入改动要求后点「提交修改」。
+3. 候选会在预览中加载，并执行构建、运行时检查与上一版回归。验收通过后交付新版本。若候选未通过，预览会回到当前已交付版本，可从 Git 面板打开失败分支。
+
+提交时，平台把修改要求、选中元素所在文件、关联样式和回归规则发给当前配置的模型。圈选支持能定位到模板源码的 JSX DOM 元素。列表中的重复元素可能来自同一段 JSX，生成的修改可能影响同模板的多项。第三方组件内部没有项目源码位置，圈选可落到外层有源码的元素。可更新的文件限于目标 TSX、全局样式和目标文件直接导入的现有样式。自动检查覆盖旧版行为，视觉效果需要在预览中查看。
+
+### V3 独立验收增量
+
+| 增量 | 授权、数据和部署依赖 | 通过条件 |
+|---|---|---|
+| 圈选修改 | 可写标签页内操作，沿用现有模型配置和 Sandpack。位置绑定当前 Git 提交和预览会话。 | 点选能定位 JSX。成功候选可预览，通过旧版回归后交付。失败候选仍可打开，当前版本继续可用。 |
+| 生成应用推送到 GitHub（待开发） | 先选用户有权写入的现有仓库和目标分支，确认要发送的快照、文件范围和仓库可见性。建议使用用户授权的 GitHub App，仅为选中的仓库申请 Contents 写权限。需要服务端处理授权回调和凭证。首个增量只发送应用导出所需文件，按目标仓库分支历史追加，浏览器内部标签和历史留在本地。 | GitHub API 替身覆盖用户取消、权限不足、分支冲突、成功响应和重试。获得真实操作授权后，用指定测试仓库核对提交内容，分支出现并发更新时保留对方的提交。[用户授权](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-with-a-github-app-on-behalf-of-a-user) · [分支引用 API](https://docs.github.com/en/rest/git/refs#update-a-reference) |
+| 生成云端分享链接（待开发） | 由用户选择一个已交付快照，确认访问范围并授权上传。需要服务端发布身份、快照存储、权限和撤销记录，以及独立域名上的隔离预览。链接固定到发布时的提交。首个增量只发布应用文件，平台模型配置、对话、验收和工作分支留在本地。使用模型的应用依赖接收端可访问且受限的模型代理。 | 替身覆盖发布、跨浏览器打开、更新本地 main 后旧链接仍指向同一提交、撤销后失效。上线验收覆盖真实存储权限、隔离域名及模型代理。 |
+
 ## 自测结论（2026-11-29）
-测试方法：`app/frontend/e2e/run.ts` 是无头自测台，使用真实的编排器、Git（LightningFS）、Dexie、断言 runner、postMessage bridge 和真实模型代理，只把 Sandpack 替换为「esbuild 打包 + 独立 jsdom 窗口」。结果写入 `app/frontend/e2e/results/`。
+测试方法：`app/frontend/e2e/run.ts` 是无头自测台，运行实际编排器、LightningFS、Dexie、断言 runner 和 postMessage bridge。预览由 esbuild 与 jsdom 替代，`s1` 和 `s13` 需连接真实模型代理，`v3` 使用流式模型替身。结果写入 `app/frontend/e2e/results/`。
 在 `app/frontend` 下运行：
 
 ```sh
@@ -44,7 +60,7 @@ pnpm exec esbuild e2e/run.ts --bundle --platform=node --format=esm --packages=ex
 node --import fake-indexeddb/auto e2e/.out/run.mjs v2
 ```
 
-其他场景可将 `v2` 替换为 `p2`、`s2`、`dsl`、`s1` 或 `s13`。可设置 `E2E_RESULTS_DIR` 将结果写到自选目录。
+其他场景可将 `v2` 替换为 `v3`、`p2`、`s2`、`dsl`、`s1` 或 `s13`。可设置 `E2E_RESULTS_DIR` 将结果写到自选目录。圈选的本地成功与失败路径可运行 `v3`，无需模型 Key。
 
 | 场景 | 结论 | 证据 |
 |---|---|---|
@@ -116,10 +132,10 @@ node --import fake-indexeddb/auto e2e/.out/run.mjs v2
 - DSL 中的 reload 并非真实页面重载：它通过卸载并重新挂载 App 来模拟，localStorage 会保留，但模块级变量不会重置。含 reload 步骤的验收记录会自动附上这条限制说明。
 - 生成应用不支持独立后端、数据库、真实登录、跨设备同步和支付。
 - 成本未内置可确认的费率，因此显示为「未知」。
-- 当前已接入在线编辑与 ZIP 导出。圈选修改、生成应用推送到 GitHub、云端分享属于 V3 计划。
+- 当前已接入在线编辑、ZIP 导出和圈选修改。生成应用推送到 GitHub、云端分享属于 V3 后续增量。
 
 ## GitHub 仓库与版本迭代
-- 目标仓库：https://github.com/mhn0207/atmos-agent （已由用户创建，脚本不会新建仓库）。状态：2026-11-29 已推送 main，远端 sha 为 `c7f6217246e2c46ee64f5b64e3de7b276f5ea71d`，未推送任何 tag，保留了远端 LICENSE 初始提交。之后迭代时重复执行发布命令即可。
+- 目标仓库为 [mhn0207/atmos-agent](https://github.com/mhn0207/atmos-agent)。2026-11-30 核对远端 `main` 为 `3c6f66e`。V2 提交 `609f58b` 和本次 V3 圈选修改在本地分支中。以下是发布平台源码的历史脚本，使用前需取得本次远端写入授权。
 - 配置 Token：在 Atoms Cloud > Keys 中添加 `GITHUB_TOKEN`（fine-grained token，需要该仓库的 Contents: Read and write 权限）。不要把 Token 写进代码、`.env` 或提交记录。
 - 发布：在仓库根目录执行 `python app/backend/scripts/github_publish.py --include-worktree`。
   - 脚本先把本地仓库克隆到可写的临时目录。

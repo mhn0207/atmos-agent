@@ -12,6 +12,8 @@
 
 手动修改复用候选分支、预览、验收与交付。改动基于打开编辑器时的 main 提交，沿用旧版验收标准作为回归项。失败候选转为 failed 分支，用户可以回到编辑器修改后再提交。ZIP 从选定快照提取应用源码，使用与 Sandpack 相同的依赖白名单版本生成本地启动配置。
 
+圈选修改只在当前已交付快照的 Sandpack 副本中给可定位的 JSX DOM 元素注入源码标记。标记由路径和字符偏移构成，在同一个提交内可重复解析。iframe 回传标记，宿主核对发送窗口、runId、SHA、会话和圈选请求。编排器从当前 main 重新解析选区，给工程师 Agent 提供该 TSX、关联样式与回归标准，并校验 ChangeSet 只更新这些文件。与手动修改共用候选交付入口和旧版验收，回归失败后回到 main，可单独打开失败分支。Git 快照和 ZIP 基于原始源码。
+
 ## 模块
 | 模块 | 文件 | 说明 |
 |---|---|---|
@@ -21,7 +23,8 @@
 | Git | src/lib/gitws.ts | 每个项目一个 LightningFS（`atoms-<id>`），提交完整快照，支持快进、tag、恢复提交 |
 | 协议 | src/lib/changeset.ts | 解析 + 校验：路径白名单、依赖白名单、本地 import 能否解析、create/update/delete 是否与基线一致 |
 | 能力清单 | src/lib/capabilities.ts | 产品与架构师共享同一份 JSON，另提供平台文件 /src/lib/atomsAi.ts |
-| 预览 | src/lib/preview.ts, components/atoms/PreviewPane.tsx, lib/bridge.ts | runner 采集错误，执行 DSL；reload 实现为重新挂载 App |
+| 预览 | src/lib/preview.ts, components/atoms/PreviewPane.tsx, lib/bridge.ts | runner 采集错误、执行 DSL；reload 重新挂载 App；独立消息类型处理圈选 |
+| 圈选源码定位 | src/lib/visual-edit.ts, lib/selection-runner.ts | 解析 TSX 源码，为预览副本标记 JSX 元素；在 iframe 内高亮、拦截选区点击并回传位置 |
 | 编排器 | src/lib/orchestrator.ts | 状态机、检查点续跑、修复预算、交付与失败处理、对账、Git 面板操作 |
 | 并发 | src/lib/lock.ts | Web Locks 独占锁；不支持时降级为 localStorage 租约锁；第二个标签页进入只读 |
 | 示例 | src/lib/examples.ts | 待办 v1 回放；v2 故障回放依次触发编译错误、运行时错误和断言失败 |

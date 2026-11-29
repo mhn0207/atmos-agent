@@ -53,7 +53,8 @@ function RunCard({ run }: { run: Run }) {
   }, [ticking]);
   const wall = run.wallMs ?? (run.endedAt ? run.endedAt - run.startedAt : now - run.startedAt);
   const codeEdit = run.source === 'code-edit';
-  const stages = codeEdit ? EDIT_STAGES : STAGES;
+  const visualEdit = run.source === 'visual-edit';
+  const stages = run.source ? EDIT_STAGES : STAGES;
   const stageIdx = stages.indexOf(run.stage === 'fix' ? 'verify' : run.stage);
   const done = run.status === 'delivered';
 
@@ -63,6 +64,7 @@ function RunCard({ run }: { run: Run }) {
         <span className="font-code text-[12px] font-semibold">v{run.version}</span>
         <span className={`text-[12px] font-semibold ${statusColor(run.status)}`}>● {STATUS_LABEL[run.status]}</span>
         {codeEdit && <span className="text-[11px] text-muted-foreground">手动修改</span>}
+        {visualEdit && <span className="text-[11px] text-muted-foreground">圈选修改</span>}
         <span className="ml-auto font-code text-[11px] text-muted-foreground">{run.id}</span>
       </div>
       <div className="mt-2 flex items-center gap-1">
@@ -78,7 +80,7 @@ function RunCard({ run }: { run: Run }) {
       </div>
       <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-0.5 text-[11.5px]">
         <span className="text-muted-foreground">修复轮次</span>
-        <span className={run.fixRound ? 'text-warning' : ''}>{codeEdit ? '手动处理' : `${run.fixRound}/${MAX_FIX_ROUNDS}${run.stage === 'fix' && run.status !== 'failed' ? ' · 修复中' : ''}`}</span>
+        <span className={run.fixRound ? 'text-warning' : ''}>{run.source ? '手动处理' : `${run.fixRound}/${MAX_FIX_ROUNDS}${run.stage === 'fix' && run.status !== 'failed' ? ' · 修复中' : ''}`}</span>
         <span className="text-muted-foreground">Token</span>
         <span>{codeEdit ? '0（手动修改）' : stats?.replay && !stats.tokens ? '录制回放（无调用）' : stats?.tokens ? `${stats.tokens.toLocaleString()}${stats.missing ? `（${stats.missing} 次未返回，未知）` : ''}` : '未知'}</span>
         <span className="text-muted-foreground">模型</span>
@@ -103,7 +105,7 @@ function RunCard({ run }: { run: Run }) {
             <button disabled={!writable} className="inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11.5px] hover:bg-accent disabled:opacity-40" onClick={() => cancelRun(run.id)}><X size={12} />放弃本次</button>
           </>
         )}
-        {codeEdit && run.status === 'awaiting_confirmation' && (
+        {run.source && run.status === 'awaiting_confirmation' && (
           <button disabled={!writable || busy} className="inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11.5px] hover:bg-accent disabled:opacity-40" onClick={() => cancelRun(run.id)}><X size={12} />放弃本次</button>
         )}
         {!busy && (run.failedBranch || (run.headSha && run.status !== 'delivered')) && (
@@ -142,7 +144,7 @@ function RecordRow({ r, run }: { r: AcceptanceRecord; run: Run }) {
           {awaiting && (
             <div className="flex gap-1.5 pt-1">
               <button disabled={!writable} className="inline-flex h-7 items-center gap-1 rounded-lg bg-primary px-2 font-semibold text-primary-foreground" onClick={() => confirmManual(run.id, r.criterionId, true, '用户在预览中确认通过')}><Check size={12} />确认通过</button>
-              <button disabled={!writable} className="inline-flex h-7 items-center gap-1 rounded-lg border px-2" onClick={() => { const n = window.prompt(run.source === 'code-edit' ? '说明不通过的原因' : '说明不通过的原因（会交给工程师修复）'); if (n !== null) confirmManual(run.id, r.criterionId, false, n); }}><X size={12} />不通过</button>
+              <button disabled={!writable} className="inline-flex h-7 items-center gap-1 rounded-lg border px-2" onClick={() => { const n = window.prompt(run.source ? '说明不通过的原因' : '说明不通过的原因（会交给工程师修复）'); if (n !== null) confirmManual(run.id, r.criterionId, false, n); }}><X size={12} />不通过</button>
             </div>
           )}
         </div>

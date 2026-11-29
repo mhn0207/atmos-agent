@@ -114,8 +114,9 @@ export interface Run {
   failedBranch?: string;
   previewSessionId?: string;
   replay?: string;
-  source?: 'code-edit';
+  source?: 'code-edit' | 'visual-edit';
   codeEdits?: FileMap;
+  selectionId?: string;
   lastVerifiedSha?: string;
   lastEvidence?: string;
   fixInProgress?: boolean;

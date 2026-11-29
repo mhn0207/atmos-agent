@@ -9,6 +9,7 @@
     "postinstall": "echo 'Dependencies installed successfully'"
   },
   "dependencies": {
+    "@babel/parser": "7.29.15",
     "@codesandbox/sandpack-react": "^2.20.0",
     "@hookform/resolvers": "^3.9.0",
     "@isomorphic-git/lightning-fs": "^4.10.5",

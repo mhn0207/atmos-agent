@@ -1,0 +1,50 @@
+[15:57:29] == S2：内置示例 v1 → 故障复现 v2（录制回放驱动真实编排器）==
+[15:57:29]   run r0vxcv36t v1 → running/acceptance/fix0
+[15:57:30]   run r0vxcv36t v1 → awaiting_preview/verify/fix0
+[15:57:38]   run r0vxcv36t v1 → delivered/deliver/fix0
+[15:57:38]     [0] dc08b63 BUILD build → pass｜bundler 报告 done，无编译错误
+[15:57:38]     [0] dc08b63 RUNTIME runtime → pass｜无异常，#root 渲染：「待办清单共 0 项 · 已完成 0添加还没有待办，先添加一条吧」
+[15:57:38]     [0] dc08b63 AC-2 auto_dom → pass｜全部 4 步通过
+[15:57:38]     [0] dc08b63 AC-3 auto_dom → pass｜全部 4 步通过｜限制：reload 通过卸载并重新挂载 App 模拟刷新，localStorage 保留，但模块级变量不会重置，并非真实页面重载
+[15:57:38]     [0] dc08b63 AC-1 auto_dom → pass｜全部 4 步通过
+[15:57:38]     [0] dc08b63 AC-4 manual → unverified｜等待人工确认
+[15:57:38]   PASS · v1 交付并打 tag · run r0vxcv36t delivered，main=249b091
+[15:57:38]   PASS · 跨窗口 DOM 断言回传 · AC-1..AC-3 均通过（经 postMessage 回传）
+[15:57:38]   run r0w4biwnx v2 → running/acceptance/fix0
+[15:57:39]   run r0w4biwnx v2 → awaiting_preview/verify/fix1
+[15:57:44]   run r0w4biwnx v2 → awaiting_preview/verify/fix2
+[15:57:57]   run r0w4biwnx v2 → awaiting_preview/verify/fix3
+[15:58:10]   run r0w4biwnx v2 → failed/verify/fix3 · 修复预算（3 轮）用尽，验收仍未通过
+[15:58:10]     [0] 0f44d9e AC-3 auto_dom → unverified｜构建失败，未执行
+[15:58:10]     [0] 0f44d9e RUNTIME runtime → unverified｜构建失败，未执行
+[15:58:10]     [0] 0f44d9e AC-4 manual → unverified｜等待人工确认
+[15:58:10]     [0] 0f44d9e AC-2 auto_dom → unverified｜构建失败，未执行
+[15:58:10]     [0] 0f44d9e AC-5 auto_dom → unverified｜构建失败，未执行
+[15:58:10]     [0] 0f44d9e BUILD build → fail｜Unexpected closing "div" tag does not match opening "FilterBar" tag (../../../src/App.tsx:34)
+[15:58:10]     [0] 0f44d9e AC-1 auto_dom → unverified｜构建失败，未执行
+[15:58:10]     [1] f3be36b BUILD build → pass｜bundler 报告 done，无编译错误
+[15:58:10]     [1] f3be36b RUNTIME runtime → fail｜未捕获异常: todos.filtr is not a function
+[15:58:10]     [1] f3be36b AC-3 auto_dom → unverified｜页面不可运行，未执行
+[15:58:10]     [1] f3be36b AC-5 auto_dom → unverified｜页面不可运行，未执行
+[15:58:10]     [1] f3be36b AC-1 auto_dom → unverified｜页面不可运行，未执行
+[15:58:10]     [1] f3be36b AC-2 auto_dom → unverified｜页面不可运行，未执行
+[15:58:10]     [1] f3be36b AC-4 manual → unverified｜等待人工确认
+[15:58:10]     [2] 50c77bf BUILD build → pass｜bundler 报告 done，无编译错误
+[15:58:10]     [2] 50c77bf RUNTIME runtime → pass｜无异常，#root 渲染：「待办清单共 0 项 · 已完成 0添加全部未完成已完成没有符合条件的待办」
+[15:58:10]     [2] 50c77bf AC-2 auto_dom → pass｜全部 4 步通过
+[15:58:10]     [2] 50c77bf AC-5 auto_dom → fail｜第 9 步失败：testid:todo-item 的数量为 1，期望 2
+[15:58:10]     [2] 50c77bf AC-3 auto_dom → pass｜全部 4 步通过｜限制：reload 通过卸载并重新挂载 App 模拟刷新，localStorage 保留，但模块级变量不会重置，并非真实页面重载
+[15:58:10]     [2] 50c77bf AC-1 auto_dom → pass｜全部 4 步通过
+[15:58:10]     [2] 50c77bf AC-4 manual → unverified｜等待人工确认
+[15:58:10]     [3] b139962 BUILD build → pass｜bundler 报告 done，无编译错误
+[15:58:10]     [3] b139962 RUNTIME runtime → pass｜无异常，#root 渲染：「待办清单共 0 项 · 已完成 0添加全部未完成已完成没有符合条件的待办」
+[15:58:10]     [3] b139962 AC-2 auto_dom → pass｜全部 4 步通过
+[15:58:10]     [3] b139962 AC-1 auto_dom → pass｜全部 4 步通过
+[15:58:10]     [3] b139962 AC-5 auto_dom → fail｜第 9 步失败：testid:todo-item 的数量为 3，期望 2
+[15:58:10]     [3] b139962 AC-3 auto_dom → pass｜全部 4 步通过｜限制：reload 通过卸载并重新挂载 App 模拟刷新，localStorage 保留，但模块级变量不会重置，并非真实页面重载
+[15:58:10]     [3] b139962 AC-4 manual → unverified｜等待人工确认
+[15:58:10]   PASS · 修复轮次计数 · status=failed，fixRound=3，验收轮次 0,1,2,3
+[15:58:10]   PASS · 三类失败依次出现 · 初次=BUILD，修复1=RUNTIME，修复2=AC-5，修复3=AC-5
+[15:58:10]   PASS · failed 分支保留且 main=v1 · failed/v2/r0w4biwnx=b139962，main=249b091=v1
+[15:58:20]   PASS · failed 分支与 v1 分别预览 · failed：构建通过、errors=0（预期可预览，功能有缺陷）；v1：errors=0，#root「待办清单共 0 项 · 已完成 0添加还」
+[15:58:20]   failed 分支提交：b139962 fix(v2): 调整未完成筛选逻辑（第 3/3 轮）[run:r0w4biwnx] | 50c77bf fix(v2): 修复 filtr 拼写错误导致的运行时异常（第 2/3 轮）[run:r0w4biwnx] | f3be36b fix(v2): 修复 FilterBar 标签未闭合导致的编译错误（第 1/3 轮）[run:r0w4biwnx] | 0f44d9e feat(v2): 新增筛选栏与筛选逻辑 [run:r0w4biwnx] | 249b091 chore(v1): 验收报告 [run:r0vxcv36t] | dc08b63 feat(v1): 创建待办清单：添加、完成统计、删除与 localStorage 持久化 [run:r0vxcv36t]

@@ -1,0 +1,28 @@
+# Architecture
+
+## 总览
+- 平台（Atoms Demo）= 静态 React SPA（app/frontend）+ FuncSea 后端（app/backend，FastAPI），后端只负责模型代理。
+- 构建、预览、Git、项目存储全部在浏览器内完成；模型调用走同源 `/api/v1/llm/*`，平台凭证只存在于服务端环境变量 APP_AI_KEY / APP_AI_BASE_URL。
+
+## 调用链
+用户输入 → ChatPanel → orchestrator.sendIdeation（产品 Agent，IdeationSchema）→ Draft（修订号）→ 确认 → startRun（创建 candidate/vN/runId 分支）
+→ 验收标准（AcceptanceSchema）→ 架构师（ArchSchema / changeRequest）→ 工程师（<file op> ChangeSet，整体校验后 commitSnapshot）
+→ PreviewPane（Sandpack，注入 /__atoms__/runner.tsx，tag = runId+sha+sessionId）→ bridge（过滤过期事件）→ 验收记录（build/runtime/auto_dom/manual）
+→ 通过：报告 commit → main 快进 → tag vN；失败：修复（共用 3 轮）→ 用尽后改名为 failed/vN/runId，main 不变。
+
+## 模块
+| 模块 | 文件 | 说明 |
+|---|---|---|
+| 模型代理 | backend/routers/llm_proxy.py, services/llm_proxy.py | /chat（平台 scope，MODEL_ALLOWLIST，默认模型 claude-opus-4.6）、/app-chat（生成应用 scope，deepseek-v4-flash）、/status；分钟级滑动窗口限流 + llm_quotas 表记每日额度；首 token 30s、总时长 180s；429 时带 Retry-After；SSE 事件：meta/delta/reasoning/usage/error/done |
+| LLM 客户端 | src/lib/llm.ts | builtin/custom 两种接入，错误分类，环境错误退避重试 2 次，提供测试连接诊断 |
+| 元数据 | src/lib/db.ts（Dexie） | projects, messages, drafts, runs（带检查点）, calls（用量）, records（验收）, events（时间线）, settings |
+| Git | src/lib/gitws.ts | 每个项目一个 LightningFS（`atoms-<id>`），提交完整快照，支持快进、tag、恢复提交 |
+| 协议 | src/lib/changeset.ts | 解析 + 校验：路径白名单、依赖白名单、本地 import 能否解析、create/update/delete 是否与基线一致 |
+| 能力清单 | src/lib/capabilities.ts | 产品与架构师共享同一份 JSON，另提供平台文件 /src/lib/atomsAi.ts |
+| 预览 | src/lib/preview.ts, components/atoms/PreviewPane.tsx, lib/bridge.ts | runner 采集错误，执行 DSL；reload 实现为重新挂载 App |
+| 编排器 | src/lib/orchestrator.ts | 状态机、检查点续跑、修复预算、交付与失败处理、对账、Git 面板操作 |
+| 并发 | src/lib/lock.ts | Web Locks 独占锁；不支持时降级为 localStorage 租约锁；第二个标签页进入只读 |
+| 示例 | src/lib/examples.ts | 待办 v1 回放；v2 故障回放依次触发编译错误、运行时错误和断言失败 |
+
+## 仓库内容
+.atoms/plan.json、acceptance.json、arch.json、reports/<runId>.json 随 commit 一起保存；提交信息格式为 `<stage>(vN): 摘要 [run:<id>]`。

@@ -1,0 +1,24 @@
+{
+  "dsl": [
+    {
+      "name": "T-1 发送",
+      "ok": true,
+      "evidence": "全部 3 步通过"
+    },
+    {
+      "name": "T-2 上一条请求挂起后的新测试",
+      "ok": true,
+      "evidence": "全部 3 步通过"
+    },
+    {
+      "name": "T-3 刷新后保留并可继续发送",
+      "ok": true,
+      "evidence": "全部 7 步通过"
+    },
+    {
+      "name": "未声明依赖在提交前被拦截",
+      "ok": true,
+      "evidence": "/src/App.tsx 引用了 uuid，但 /package.json 的 dependencies 中没有声明"
+    }
+  ]
+}

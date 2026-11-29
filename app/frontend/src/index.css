@@ -1,0 +1,65 @@
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Manrope:wght@400;500;600;700&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 220 15% 6%;
+    --foreground: 216 12% 91%;
+    --card: 220 15% 10%;
+    --card-foreground: 216 12% 91%;
+    --popover: 218 14% 13%;
+    --popover-foreground: 216 12% 91%;
+    --primary: 82 87% 62%;
+    --primary-foreground: 220 15% 6%;
+    --secondary: 218 14% 13%;
+    --secondary-foreground: 216 12% 91%;
+    --muted: 218 14% 13%;
+    --muted-foreground: 216 8% 58%;
+    --accent: 218 13% 17%;
+    --accent-foreground: 216 12% 91%;
+    --destructive: 5 85% 65%;
+    --destructive-foreground: 220 15% 6%;
+    --warning: 39 90% 62%;
+    --info: 205 85% 72%;
+    --border: 218 13% 17%;
+    --input: 218 13% 20%;
+    --ring: 82 87% 62%;
+    --radius: 0.5rem;
+    --sidebar-background: 220 15% 10%;
+    --sidebar-foreground: 216 12% 91%;
+    --sidebar-primary: 82 87% 62%;
+    --sidebar-primary-foreground: 220 15% 6%;
+    --sidebar-accent: 218 13% 17%;
+    --sidebar-accent-foreground: 216 12% 91%;
+    --sidebar-border: 218 13% 17%;
+    --sidebar-ring: 82 87% 62%;
+  }
+  .dark { color-scheme: dark; }
+}
+
+@layer base {
+  * { @apply border-border; }
+  html, body, #root { height: 100%; }
+  body {
+    @apply bg-background text-foreground;
+    font-family: 'Manrope', 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif;
+    font-size: 13px;
+    line-height: 1.55;
+    color-scheme: dark;
+  }
+  :focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 1px; }
+}
+
+@layer components {
+  .font-code { font-family: 'JetBrains Mono', ui-monospace, monospace; }
+  .panel-title { @apply flex h-9 shrink-0 items-center justify-between border-b px-3 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground; }
+  .text-warning { color: hsl(var(--warning)); }
+  .text-info { color: hsl(var(--info)); }
+  .bg-warning\/15 { background-color: hsl(var(--warning) / 0.15); }
+  .border-warning\/40 { border-color: hsl(var(--warning) / 0.4); }
+  .scroll-thin { scrollbar-width: thin; scrollbar-color: hsl(var(--accent)) transparent; }
+  .pulse-dot { @apply inline-block h-1.5 w-1.5 rounded-full bg-primary; animation: pulse 1.2s ease-in-out infinite; }
+}

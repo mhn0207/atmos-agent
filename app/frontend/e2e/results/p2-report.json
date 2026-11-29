@@ -1,0 +1,44 @@
+{
+  "p2": [
+    {
+      "name": "ChangeSet 校验",
+      "ok": true,
+      "evidence": "7 个 <file> 块全部合法"
+    },
+    {
+      "name": "commit 后回读一致",
+      "ok": true,
+      "evidence": "main=90adab1 tag v1，回读 8 个文件"
+    },
+    {
+      "name": "v1 预览可运行",
+      "ok": true,
+      "evidence": "errors=0，#root：「待办清单共 0 项 · 已完成 0添加还没有待办，先添加一条吧」"
+    },
+    {
+      "name": "注入运行时错误并采集",
+      "ok": true,
+      "evidence": "未捕获异常: t.filtr is not a function"
+    },
+    {
+      "name": "注入编译错误并采集",
+      "ok": true,
+      "evidence": "Unexpected closing \"div\" tag does not match opening \"TodoInput\" tag (../../../src/App.tsx:28)"
+    },
+    {
+      "name": "失败不动 main",
+      "ok": true,
+      "evidence": "main=90adab1，failed/v2/p2=7fbab03"
+    },
+    {
+      "name": "恢复到上一个可用版本",
+      "ok": true,
+      "evidence": "恢复提交 4304376，内容与 v1 相同，预览 errors=0；tag：v1"
+    },
+    {
+      "name": "过期预览事件被丢弃",
+      "ok": true,
+      "evidence": "staleCount 0→1"
+    }
+  ]
+}

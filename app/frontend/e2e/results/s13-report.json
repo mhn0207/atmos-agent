@@ -1,0 +1,22 @@
+{
+  "s1": {
+    "pid": "p_s1_mx1z5qf7",
+    "runId": "rz6cfq1vi",
+    "status": "interrupted",
+    "fixRound": 0,
+    "checks": [
+      {
+        "name": "交付并打 tag",
+        "ok": false,
+        "evidence": "run rz6cfq1vi interrupted，fixRound=0，main=—"
+      },
+      {
+        "name": "真实模型调用且 usage 来自接口",
+        "ok": true,
+        "evidence": "2 次调用，合计 5254 tokens（usage 来源 api）"
+      }
+    ],
+    "tokens": 5254,
+    "calls": 2
+  }
+}

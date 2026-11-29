@@ -1,0 +1,43 @@
+{
+  "title": "llm_quotas",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "integer"
+    },
+    "client_key": {
+      "type": "string"
+    },
+    "day": {
+      "type": "string"
+    },
+    "scope": {
+      "type": "string"
+    },
+    "request_count": {
+      "type": "integer"
+    },
+    "token_count": {
+      "type": "integer"
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "read_only": true
+    },
+    "updated_at": {
+      "type": "string",
+      "format": "date-time",
+      "read_only": true
+    }
+  },
+  "required": [
+    "id",
+    "client_key",
+    "day",
+    "scope",
+    "request_count",
+    "token_count"
+  ],
+  "create_only": false
+}

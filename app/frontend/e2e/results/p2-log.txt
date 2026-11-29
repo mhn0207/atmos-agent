@@ -1,0 +1,9 @@
+[15:57:12] == P2：固定多文件 React 项目 · 写文件→commit→预览→注入真实错误并采集→恢复 ==
+[15:57:12]   PASS · ChangeSet 校验 · 7 个 <file> 块全部合法
+[15:57:12]   PASS · commit 后回读一致 · main=90adab1 tag v1，回读 8 个文件
+[15:57:17]   PASS · v1 预览可运行 · errors=0，#root：「待办清单共 0 项 · 已完成 0添加还没有待办，先添加一条吧」
+[15:57:22]   PASS · 注入运行时错误并采集 · 未捕获异常: t.filtr is not a function
+[15:57:22]   PASS · 注入编译错误并采集 · Unexpected closing "div" tag does not match opening "TodoInput" tag (../../../src/App.tsx:28)
+[15:57:22]   PASS · 失败不动 main · main=90adab1，failed/v2/p2=7fbab03
+[15:57:28]   PASS · 恢复到上一个可用版本 · 恢复提交 4304376，内容与 v1 相同，预览 errors=0；tag：v1
+[15:57:28]   PASS · 过期预览事件被丢弃 · staleCount 0→1

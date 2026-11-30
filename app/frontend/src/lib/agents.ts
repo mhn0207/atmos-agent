@@ -124,6 +124,10 @@ export function acceptancePrompt(plan: PlanSpec, prior: Criterion[] | null, goal
 - 每次测试开始前 localStorage 会被清空，页面从初始状态开始；测试之间互不依赖，每条标准自带完整前置步骤。
 - reload 用于验证刷新后数据保留（localStorage）。
 - 涉及真实模型回复等不确定内容时，只断言稳定元素，不要断言具体文字。真实模型请求可能因额度或网关失败，auto_dom 步骤只验证发送后立即可观测的结果（用户消息出现、输入框清空、刷新后历史保留）；“回复下方显示 request_id/模型名”“失败时显示错误并可重试”这类依赖外部结果的标准用 method=manual（required=false），写清人工确认方法。
+- 断言必须在 5 秒内可观测：runner 的 wait 单步最多 5 秒，expectVisible / expectText 各最多等 5 秒，整轮断言上限 120 秒。不要写需要真实等待超过 3 秒才能出现的结果，例如倒计时结束、动画播完、网络请求返回。这类功能只断言初始稳定状态和点击后立即发生的变化，其余写成 method=manual 并说明人工确认方法。
+- 被断言的元素必须常驻渲染、只切换可见性；不要假设元素会在状态变化时才挂载。工程师会按“常驻 DOM + 切换可见性”实现，标准也应按此书写。
+- 在 click / type 与后续断言之间加 {"action":"wait","ms":300}，不要依赖 expectVisible 自带的 5 秒兜底去等待状态更新。
+- 每条 auto_dom 标准的步骤总数控制在 6 步以内，避免单条标准超时。
 - 每条测试开始前，进行中的网络请求会被中止。
 - 无法自动断言的写 method=manual、steps=[]、manualHow 说明人工如何确认；手动项默认 required=false。
 - id 形如 AC-1、AC-2。数量 3-7 条。
@@ -159,6 +163,8 @@ const ENGINEER_RULES = `输出协议（严格遵守）：
 - 状态约束（平台验收会在同一页面中重新挂载 App 来模拟刷新，模块级变量不会重置）：会话状态放在组件内（useState/useReducer），初始值在挂载时从 localStorage 读取；不要用模块级可变变量或模块级 store 保存“请求中”、消息列表等状态。
 - 表单：输入框用受控组件（value + onChange）；提交/发送按钮的 disabled 只取决于“输入是否为空”和“本组件当前是否有请求进行中”；请求进行中的标志必须在 finally 中复位，请求失败时显示错误且按钮恢复可用。
 - 验收标准中列出的每个 testid 都要以 data-testid 精确出现在对应元素上（输入框放在 input/textarea 本身，按钮放在 button 上，列表项每项一个）。
+- 被验收标准断言的元素必须常驻渲染，只通过 className / hidden / aria-hidden / style 切换可见性；不要用 {condition && <div/>} 这类条件挂载，否则断言可能看不到元素。
+- 不要设计需要真实等待数秒才出现的结果（倒计时结束、动画结束、请求返回）作为被断言的唯一证据；如需这类功能，元素仍应常驻并切换内容或可见性。
 - localStorage 读写需 try/catch，JSON 解析失败时回退默认值。
 - 不要 console.error，不要留 TODO。界面文案用中文，界面整洁美观。`;
 

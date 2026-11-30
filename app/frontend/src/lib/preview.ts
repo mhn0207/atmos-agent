@@ -98,7 +98,12 @@ function setValue(el: any, value: string) {
 }
 async function runStep(s: any): Promise<string | null> {
   switch (s.action) {
-    case 'wait': await sleep(Math.min(s.ms || 300, 5000)); return null;
+    case 'wait': {
+      const want = s.ms || 300;
+      const capped = Math.min(want, 5000);
+      await sleep(capped);
+      return want > 5000 ? 'wait 请求 ' + want + 'ms，但 runner 单步上限 5000ms，只等待了 ' + capped + 'ms；依赖长等待的断言应改为人工验收' : null;
+    }
     case 'reload': await abortInflight(); mount(); await sleep(500); return null;
     case 'type': {
       const el: any = await waitFor(() => find(s.target).find((e) => /INPUT|TEXTAREA|SELECT/.test(e.tagName) || e.querySelector('input,textarea')));
@@ -117,9 +122,19 @@ async function runStep(s: any): Promise<string | null> {
     }
     case 'expectText': {
       const ok = await waitFor(() => (s.target ? find(s.target) : [document.getElementById('root')!]).some((e) => (e.textContent || '').includes(s.text) || String((e as any).value || '').includes(s.text)), 5000);
-      return ok ? null : '未在 ' + (s.target || '页面') + ' 中找到文本「' + s.text + '」';
+      if (ok) return null;
+      const els = s.target ? find(s.target) : [];
+      const hint = s.target && els.length === 0 ? '（目标元素不存在，可能使用了条件渲染；被断言的元素应常驻 DOM）' : '';
+      return '未在 ' + (s.target || '页面') + ' 中找到文本「' + s.text + '」' + hint;
     }
-    case 'expectVisible': { const ok = await waitFor(() => find(s.target).some(visible), 5000); return ok ? null : '元素不存在或不可见 ' + s.target; }
+    case 'expectVisible': {
+      const ok = await waitFor(() => find(s.target).some(visible), 5000);
+      if (ok) return null;
+      const els = find(s.target);
+      return els.length
+        ? '元素存在但不可见 ' + s.target + '（存在 ' + els.length + ' 个）'
+        : '元素不存在 ' + s.target + '（可能使用了条件渲染；被断言的元素应常驻 DOM 并只切换可见性）';
+    }
     case 'expectCount': {
       const ok = await waitFor(() => find(s.target).length === s.count, 3000);
       return ok ? null : s.target + ' 的数量为 ' + find(s.target).length + '，期望 ' + s.count;

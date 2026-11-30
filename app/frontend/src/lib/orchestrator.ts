@@ -732,6 +732,40 @@ function appendCriteria(existing: Criterion[], additions: Criterion[]) {
   })];
 }
 
+/** runner 的硬上限：wait 单步 ≤5s；单条标准累计 wait 超过 20s 时整轮断言很可能超时 */
+const STEP_WAIT_MAX_MS = 5000;
+const MAX_TOTAL_WAIT_MS = 20000;
+
+/**
+ * 验收标准可执行性预检。
+ * 标准由模型生成，可能写出 runner 不可能满足的断言（例如「输入 1 分钟后等待完成提示」需要真实等 60 秒）。
+ * 这类标准在工程师开工前就注定失败，会白白消耗 3 轮修复预算，因此在这里降级为人工项。
+ * 返回调整后的标准，以及给用户看的调整说明。
+ */
+export function preflightCriteria(criteria: Criterion[]): { criteria: Criterion[]; notes: string[] } {
+  const notes: string[] = [];
+  const out = criteria.map((c) => {
+    if (c.method !== 'auto_dom' || !c.steps.length) return c;
+    // 单步 wait 超过 runner 上限时会被静默截断，依赖它的断言等于没等，必须降级
+    const longWait = c.steps.find((s: any) => s.action === 'wait' && (s.ms || 0) > STEP_WAIT_MAX_MS) as { ms: number } | undefined;
+    const totalWait = c.steps.reduce((n, s: any) => n + (s.action === 'wait' ? (s.ms || 300) : 0), 0);
+    const waitTooLong = totalWait > MAX_TOTAL_WAIT_MS;
+    if (!longWait && !waitTooLong) return c;
+    const why = longWait
+      ? `需要单步等待 ${longWait.ms} 毫秒，超过 runner 单步上限 ${STEP_WAIT_MAX_MS / 1000} 秒`
+      : `累计等待 ${Math.round(totalWait / 1000)} 秒，超过 ${MAX_TOTAL_WAIT_MS / 1000} 秒上限`;
+    notes.push(`${c.id}「${c.title}」：${why}，已改为人工验收`);
+    return {
+      ...c,
+      method: 'manual' as const,
+      required: false,
+      manualHow: `自动断言不可执行（${why}）。请在预览中人工确认：${c.title}。`,
+      steps: [],
+    };
+  });
+  return { criteria: out, notes };
+}
+
 const supplementSchema = z.discriminatedUnion('decision', [
   z.object({
     decision: z.literal('apply'),
@@ -794,7 +828,12 @@ async function applySupplements(run: Run, signal: AbortSignal) {
         return requestSupplementConfirmation(current, [message.id], old, data.reason, data.impact, [KEEP_PLAN, ADJUST_PLAN]);
       }
       const revised = reviseCriteria(old, data.replacements);
-      const criteria = appendCriteria(revised.criteria, data.additions);
+      const generated = appendCriteria(revised.criteria, data.additions);
+      const preflight = preflightCriteria(generated);
+      const criteria = preflight.criteria;
+      if (preflight.notes.length) {
+        await addRunEvent(run, { type: 'retry', agent: '产品', text: `验收标准预检：${preflight.notes.join('；')}` });
+      }
       const criterionIds = [...data.replacements.map(({ criterion }) => criterion.id), ...criteria.slice(old.length).map((c) => c.id)];
       if (revised.changesDeliveredRule) {
         return requestSupplementConfirmation(current, [message.id], criteria, '补充会改变已交付版本的验收行为，需要你确认。', revised.impact, [APPROVE_RULE, KEEP_PLAN], criterionIds);
@@ -850,8 +889,12 @@ async function stageAcceptance(run: Run, signal: AbortSignal) {
   );
   const inherited = prior?.map((c) => ({ ...c, regression: true })) ?? [];
   const revised = reviseCriteria(inherited, data.replacements);
-  const criteria = appendCriteria(revised.criteria, data.criteria.filter((c) => !inherited.some((old) => old.id === c.id)));
-  if (criteria.length === inherited.length && !revised.impact) throw new Error('模型没有生成本次需求对应的验收规则');
+  const generated = appendCriteria(revised.criteria, data.criteria.filter((c) => !inherited.some((old) => old.id === c.id)));
+  if (generated.length === inherited.length && !revised.impact) throw new Error('模型没有生成本次需求对应的验收规则');
+  const { criteria, notes } = preflightCriteria(generated);
+  for (const note of notes) {
+    await addRunEvent(run, { type: 'retry', agent: '产品', text: `验收标准预检：${note}` });
+  }
   if (revised.impact) {
     return db.transaction('rw', [db.runs, db.messages, db.projects], async () => {
       await activeRun(run);
@@ -859,7 +902,9 @@ async function stageAcceptance(run: Run, signal: AbortSignal) {
     });
   }
   return checkpoint(run, 'acceptance', '验收标准已生成', { criteria }, {
-    agent: 'product', kind: 'text', content: `本次验收共 ${criteria.length} 条，其中 ${inherited.length} 条直接继承自已交付版本。`,
+    agent: 'product', kind: 'text',
+    content: `本次验收共 ${criteria.length} 条，其中 ${inherited.length} 条直接继承自已交付版本。` +
+      (notes.length ? `\n另有 ${notes.length} 条标准超出自动断言的时间上限，已改为可选人工验收：${notes.join('；')}` : ''),
   });
 }
 

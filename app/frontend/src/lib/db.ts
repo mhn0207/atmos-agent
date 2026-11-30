@@ -213,7 +213,7 @@ export const uid = (p = '') => p + Date.now().toString(36).slice(-5) + Math.rand
 export const DEFAULT_SETTINGS: LlmSettings = {
   provider: 'builtin',
   builtinModel: 'claude-opus-4.6',
-  custom: { baseUrl: 'https://api.openai.com/v1', apiKey: '', model: 'gpt-4o-mini' },
+  custom: { baseUrl: 'https://api.deepseek.com', apiKey: '', model: 'deepseek-chat' },
 };
 
 export async function getLlmSettings(): Promise<LlmSettings> {

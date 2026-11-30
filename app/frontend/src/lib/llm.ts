@@ -31,20 +31,55 @@ export interface CallResult {
 }
 
 export interface CustomProvider { baseUrl: string; apiKey: string; model: string }
-export interface LlmSettings { provider: 'builtin' | 'custom'; builtinModel: string; custom: CustomProvider; preset?: 'local-relay' | null }
+export type LlmPreset = 'local-relay' | 'deepseek';
+export interface LlmSettings { provider: 'builtin' | 'custom'; builtinModel: string; custom: CustomProvider; preset?: LlmPreset | null }
 
 /** 本机中转站预设（OpenAI Chat Completions 协议）；API Key 由用户在界面填写，只存本地 IndexedDB */
 export const LOCAL_RELAY_PRESET = { name: '本机中转站（OpenAI 协议）', short: '本机中转站', baseUrl: 'http://127.0.0.1:3065/v1', model: 'cn-flash' } as const;
 
+/** DeepSeek 官方接口预设（OpenAI 兼容协议，官方支持浏览器跨域）；用户只填自己的 API Key */
+export const DEEPSEEK_PRESET = {
+  name: 'DeepSeek 官方接口',
+  short: 'DeepSeek',
+  baseUrl: 'https://api.deepseek.com',
+  model: 'deepseek-chat',
+  models: ['deepseek-chat', 'deepseek-reasoner'],
+} as const;
+
+const PRESETS: Record<LlmPreset, { name: string; short: string; baseUrl: string; model: string }> = {
+  'local-relay': LOCAL_RELAY_PRESET,
+  deepseek: DEEPSEEK_PRESET,
+};
+
+/** 按 Base URL 反推预设（兼容旧数据里没有 preset 字段的设置） */
+export function presetForBaseUrl(baseUrl: string): LlmPreset | null {
+  const base = baseUrl.replace(/\/+$/, '').toLowerCase();
+  if (base === DEEPSEEK_PRESET.baseUrl) return 'deepseek';
+  if (base === LOCAL_RELAY_PRESET.baseUrl) return 'local-relay';
+  return null;
+}
+
+/** 当前设置对应的预设；provider 不是 custom 时为 null */
+export function presetOf(s: LlmSettings): LlmPreset | null {
+  if (s.provider !== 'custom') return null;
+  return s.preset ?? presetForBaseUrl(s.custom.baseUrl);
+}
+
 /** 是否正在使用本机/内网中转站（预设或自填本机地址） */
 export function usesLocalRelay(s: LlmSettings): boolean {
-  return s.provider === 'custom' && (s.preset === 'local-relay' || isLocalEndpoint(s.custom.baseUrl));
+  return s.provider === 'custom' && (presetOf(s) === 'local-relay' || isLocalEndpoint(s.custom.baseUrl));
+}
+
+/** 是否正在使用 DeepSeek 官方接口 */
+export function usesDeepSeek(s: LlmSettings): boolean {
+  return presetOf(s) === 'deepseek';
 }
 
 /** 界面显示的当前模型来源 */
 export function settingsLabel(s: LlmSettings): string {
   if (s.provider !== 'custom') return `平台内置 AI · ${s.builtinModel}`;
-  if (s.preset === 'local-relay') return `${LOCAL_RELAY_PRESET.short} · ${s.custom.model}`;
+  const preset = presetOf(s);
+  if (preset) return `${PRESETS[preset].short} · ${s.custom.model}`;
   return `自定义接口 · ${s.custom.model}`;
 }
 
@@ -190,7 +225,10 @@ async function callCustom(messages: ChatMsg[], p: CustomProvider, maxTokens: num
   }
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    throw new LlmError(codeFromStatus(res.status), `HTTP ${res.status}：${text.slice(0, 200)}`, Number(res.headers.get('Retry-After')) || undefined);
+    const keyHint = res.status === 401 || res.status === 403
+      ? '（API Key 无效或没有权限：请在「模型设置」中检查 Key 是否正确、是否有该模型的访问权限）'
+      : '';
+    throw new LlmError(codeFromStatus(res.status), `HTTP ${res.status}：${text.slice(0, 200)}${keyHint}`, Number(res.headers.get('Retry-After')) || undefined);
   }
   const out: CallResult = { content: '', reasoning: '', usage: null, usageSource: 'unknown', requestId: res.headers.get('x-request-id') || '', model: p.model, ttftMs: null, durationMs: 0 };
   for await (const data of readSse(res, h.signal)) {
@@ -211,7 +249,10 @@ async function callCustom(messages: ChatMsg[], p: CustomProvider, maxTokens: num
     }
   }
   out.durationMs = Math.round(performance.now() - started);
-  if (!out.content) throw new LlmError('server', '模型返回空内容（接口可能不支持流式）');
+  if (!out.content) {
+    if (out.reasoning) throw new LlmError('server', '模型只返回了推理内容、没有正文（可能是输出被 max_tokens 截断，请重试或换用 deepseek-chat）');
+    throw new LlmError('server', '模型返回空内容（接口可能不支持流式）');
+  }
   return out;
 }
 
@@ -255,7 +296,10 @@ export async function testCustomConnection(p: CustomProvider): Promise<{ step: s
   const base = p.baseUrl.replace(/\/+$/, '');
   try { new URL(base); steps.push({ step: 'Base URL 格式', ok: true, detail: base }); }
   catch { steps.push({ step: 'Base URL 格式', ok: false, detail: '不是合法 URL' }); return steps; }
+  const deepseek = presetForBaseUrl(base) === 'deepseek';
   const local = isLocalEndpoint(base);
+  if (!p.apiKey.trim()) steps.push({ step: 'API Key', ok: false, detail: deepseek ? '尚未填写 DeepSeek API Key：请到 platform.deepseek.com 创建后填入' : '尚未填写 API Key' });
+  if (deepseek) steps.push({ step: '接口识别', ok: true, detail: 'DeepSeek 官方接口（OpenAI 兼容，浏览器可直连，无需 CORS 配置）' });
   if (local) {
     const notes = localEndpointNotes(base);
     notes.forEach((n, i) => steps.push({ step: `本机中转站须知 ${i + 1}`, ok: true, detail: n }));
@@ -265,14 +309,19 @@ export async function testCustomConnection(p: CustomProvider): Promise<{ step: s
     modelsRes = await fetch(base + '/models', { headers: { Authorization: `Bearer ${p.apiKey}` } });
     steps.push({ step: '网络 / CORS 预检', ok: true, detail: `可访问（HTTP ${modelsRes.status}）` });
   } catch (e) {
-    const hint = local
+    const hint = deepseek
+      ? '浏览器无法访问 DeepSeek：请检查网络连通性、是否被代理/防火墙拦截，以及浏览器是否拦截了该请求。'
+      : local
       ? '浏览器无法访问本机中转站。可能原因：① 中转站未运行或端口不对；② 未返回 CORS 头（Access-Control-Allow-Origin，并允许 Authorization 头）；③ 本地网络访问被拦截（Chrome 权限提示被拒绝，或预检缺少 Access-Control-Allow-Private-Network: true）；④ 混合内容被浏览器拦截（Safari 常见）。可在浏览器开发者工具 Console/Network 中查看具体原因。'
       : '浏览器无法访问：DNS/网络失败，或服务未返回 Access-Control-Allow-Origin 并允许 Authorization 头。';
     steps.push({ step: '网络 / CORS 预检', ok: false, detail: `${hint}${(e as Error).message}` });
-    steps.push({ step: '中转站需返回的 CORS 响应头', ok: false, detail: `\n${corsHeadersHint()}` });
+    if (!deepseek) steps.push({ step: '中转站需返回的 CORS 响应头', ok: false, detail: `\n${corsHeadersHint()}` });
     return steps;
   }
-  if (modelsRes.status === 401 || modelsRes.status === 403) { steps.push({ step: '鉴权', ok: false, detail: 'API Key 无效（401/403）' }); return steps; }
+  if (modelsRes.status === 401 || modelsRes.status === 403) {
+    steps.push({ step: '鉴权', ok: false, detail: deepseek ? 'API Key 无效（401/403）：请在 platform.deepseek.com 的 API Keys 页面确认 Key 正确、未删除且有余额' : 'API Key 无效（401/403）' });
+    return steps;
+  }
   steps.push({ step: '鉴权', ok: true, detail: '通过' });
   if (modelsRes.ok) {
     try {

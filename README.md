@@ -146,6 +146,14 @@ node --import fake-indexeddb/auto e2e/.out/run.mjs v2
   - 5xx 或 overloaded → `server`
 - 配置好以后，需要重启后端进程才会生效，生效后可以在 `/status` 里看到，`relay_protocol` 字段显示当前使用的协议。
 
+### 浏览器直连 DeepSeek（推荐，只需自己的 API Key）
+- 打开右上角「模型设置」，点顶部预设「DeepSeek 官方接口」。Base URL 自动填入 `https://api.deepseek.com`，模型可选 `deepseek-chat`（默认，速度快、适合编排）或 `deepseek-reasoner`（带推理链，更慢更贵）。
+- 在「API Key」里填入在 [platform.deepseek.com](https://platform.deepseek.com/api_keys) 创建的 Key，点「保存」。Key 只保存在当前浏览器的 IndexedDB，请求由浏览器直接发往 DeepSeek 官方接口（`POST https://api.deepseek.com/chat/completions`，Bearer 鉴权，流式 SSE），不经过平台服务器，也不需要平台 AI 余额。
+- 保存后所有 Agent（构思、验收标准、架构、工程师、修复、圈选修改）都改用 DeepSeek，顶栏显示「DeepSeek · deepseek-chat」；运行卡、时间线和交付总结里的模型名、usage、request_id 照常记录。点「测试连接」会依次检查 Base URL、Key 是否填写、网络/CORS、鉴权（401/403 会直接提示 Key 无效）、模型是否存在和流式输出。
+- DeepSeek 官方接口允许浏览器跨域调用（`Access-Control-Allow-Origin` 回显当前页面域名），本地开发和生产域名都能直接用，不需要额外配置 CORS 代理。
+- 注意：生成应用内部的 AI 回复类功能仍然走云端 `/api/v1/llm/app-chat`，受平台额度和余额限制，不会使用你浏览器里的 DeepSeek Key；涉及这类功能时，方案卡默认选择「模拟回复」档。如果想让生成应用也用 DeepSeek，目前需要配置服务端中转站（见上文 `RELAY_*`，`RELAY_BASE_URL=https://api.deepseek.com`、`RELAY_MODEL=deepseek-chat`）。
+- 换设备、清空浏览器数据或换浏览器后需要重新填写 Key；请勿在公共设备上保存 Key。
+
 ### 浏览器直连本机中转站（自定义模型接口）
 - 打开右上角「模型设置」，选择「自定义 OpenAI 兼容接口」，然后填写：
   - Base URL：例如 `http://127.0.0.1:3065/v1`
@@ -166,7 +174,7 @@ node --import fake-indexeddb/auto e2e/.out/run.mjs v2
 - 运行卡「模型」行、时间线「调用完成」事件和交付总结，会显示「提供方：请求模型 → 实际模型」；接口没有返回 usage 时显示「未知」。生成应用的 `atomsAi.chat()` 返回的结果里也包含实际的 `provider` 和 `model`。
 
 ## 已知限制
-- 平台 AI 免费额度（$1）已用完。可以配置中转站（RELAY_*）、在「模型设置」中改用浏览器直连的自定义接口，或者给 Cloud & AI Wallet 充值。中转站目前还没有经过真实请求验证。
+- 平台 AI 免费额度（$1）已用完。推荐在「模型设置」中点「DeepSeek 官方接口」预设并填入自己的 DeepSeek API Key（浏览器直连，见上文）；也可以配置服务端中转站（RELAY_*），或给 Cloud & AI Wallet 充值。中转站目前还没有经过真实请求验证。
 - 内置模型可能限流，或当日额度用完；此时界面会提示等待时间，也可以在「模型设置」中改用自定义接口（需要支持 CORS）。
 - 验收 runner 在每条测试开始前、以及 reload 步骤中，会中止生成应用进行中的 fetch 请求；click 步骤最多等待 3 秒让按钮变为可用。依赖真实模型回复的标准默认标为人工项。
 - 平台网关凭证错误以 `auth` 类型返回，AI 余额不足（`insufficient_ai_balance`）以 `quota` 类型返回；两种情况下 run 都会被标为 interrupted，不计入修复轮次，界面会分别提示「检查凭证」或「充值后点继续，或改用自定义接口」。

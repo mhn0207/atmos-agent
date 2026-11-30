@@ -668,6 +668,17 @@ async function driveRun(runId: string) {
       const result = await stageVerify(run, signal);
       run = await activeRun(run);
       if (result.result === 'stale') continue;
+      if (result.result === 'retry') {
+        // 断言整轮超时：重载预览再验一次，不消耗修复预算。连续 2 次仍超时则判失败。
+        const tries = (run.verifyRetries ?? 0) + 1;
+        if (tries > 2) {
+          if (await failRun(run, 'DOM 断言连续 3 次未能在 120 秒内回传结果（预览 iframe 无响应），请检查生成应用是否有死循环或无限渲染')) return;
+          continue;
+        }
+        await updateActiveRun(run, { verifyRetries: tries, lastVerifiedSha: undefined });
+        await addRunEvent(run, { type: 'retry', agent: '测试', text: `重新加载预览重试验收（第 ${tries}/2 次），不消耗修复预算` });
+        continue;
+      }
       if (result.result === 'pass') {
         if (await deliver(run)) return;
         continue;
@@ -869,7 +880,7 @@ async function applySupplementRevision(run: Run, messages: ChatMessage[], criter
     goal: [run.goal, ...requirements.map((text) => '补充要求：' + text)].join('\n'),
     stage: run.arch ? 'engineer' : 'architect',
     generationRevision: run.generationRevision ?? (run.headSha ? run.planRevision : undefined),
-    lastVerifiedSha: undefined, lastVerifiedRevision: undefined, lastEvidence: undefined,
+    lastVerifiedSha: undefined, lastVerifiedRevision: undefined, lastEvidence: undefined, verifyRetries: undefined,
     fixInProgress: false, fixRound: 0, changeRequest: null, changeRequestMessageId: undefined, supplementProposal: undefined,
     checkpoints: [...run.checkpoints, { stage: 'acceptance', at: Date.now(), note }],
   });
@@ -1098,7 +1109,7 @@ async function stageFix(run: Run, signal: AbortSignal): Promise<boolean> {
 /* 验收                                                                */
 /* ------------------------------------------------------------------ */
 
-interface VerifyOutcome { result: 'pass' | 'fail' | 'manual' | 'stale'; evidence: string }
+interface VerifyOutcome { result: 'pass' | 'fail' | 'manual' | 'stale' | 'retry'; evidence: string }
 
 export function matchesVerification(run: Run, record: AcceptanceRecord) {
   return record.commitSha === run.headSha && record.planRevision === run.planRevision
@@ -1163,10 +1174,17 @@ async function stageVerify(run: Run, signal: AbortSignal): Promise<VerifyOutcome
       ensureActive(signal);
       const results = await bridge.runTests(tag, autoCriteria.map((c) => ({ criterionId: c.id, steps: c.steps as any })), 120000);
       ensureActive(signal);
+      if (!results) {
+        await addRunEvent(run, { type: 'retry', agent: '测试', text: 'DOM 断言在 120 秒内没有回传结果（预览 iframe 可能卡死）。本轮按未验证处理，重新加载预览后再试一次。' });
+      }
       for (const c of autoCriteria) {
         const r = results?.find((x) => x.criterionId === c.id);
         const reloadNote = c.steps.some((s: any) => s.action === 'reload') ? RELOAD_LIMITATION : '';
-        rec({ criterionId: c.id, title: c.title, method: 'auto_dom', required: c.required, regression: c.regression, action: c.steps.map((s: any) => `${s.action}${s.target ? ' ' + s.target : ''}${s.value ? `="${s.value}"` : ''}${s.text ? ` "${s.text}"` : ''}${s.count != null ? ` =${s.count}` : ''}`).join(' → '), observed: (r ? r.observed : '断言执行超时') + reloadNote, verdict: r ? (r.pass ? 'pass' : 'fail') : 'fail' });
+        // 整轮超时（results 为 null）时不把标准判为失败，否则会触发无意义的修复轮次；
+        // 记为 unverified 让编排器按环境问题重试预览。
+        const observed = r ? r.observed : results ? '断言没有回传该条结果' : '断言整轮超时，未执行';
+        const verdict = r ? (r.pass ? 'pass' : 'fail') : results ? 'fail' : 'unverified';
+        rec({ criterionId: c.id, title: c.title, method: 'auto_dom', required: c.required, regression: c.regression, action: c.steps.map((s: any) => `${s.action}${s.target ? ' ' + s.target : ''}${s.value ? `="${s.value}"` : ''}${s.text ? ` "${s.text}"` : ''}${s.count != null ? ` =${s.count}` : ''}`).join(' → '), observed: observed + reloadNote, verdict });
       }
     }
   }
@@ -1180,15 +1198,20 @@ async function stageVerify(run: Run, signal: AbortSignal): Promise<VerifyOutcome
     const current = await activeRun(run);
     if (current.headSha !== sha || current.verificationEpoch !== run.verificationEpoch || (await pendingSupplements(run.id)).length) return false;
     await db.records.bulkAdd(recs);
-    await patchRun(run.id, { lastVerifiedSha: sha, lastVerifiedRevision: run.planRevision });
+    await patchRun(run.id, { lastVerifiedSha: sha, lastVerifiedRevision: run.planRevision, verifyRetries: undefined });
     return true;
   });
   if (!recorded) return { result: 'stale', evidence: '' };
 
   const failed = recs.filter((r) => r.verdict === 'fail');
+  const unverifiedAuto = recs.filter((r) => r.method !== 'manual' && r.verdict === 'unverified');
   const autoPass = failed.length === 0 && recs.filter((r) => r.method !== 'manual').every((r) => r.verdict === 'pass');
   const passCount = recs.filter((r) => r.verdict === 'pass').length;
   await addRunEvent(run, { type: 'verify', agent: '测试', text: `验收 ${short(sha)}：通过 ${passCount}，失败 ${failed.length}，未验证 ${recs.length - passCount - failed.length}` });
+  // 断言整轮超时（iframe 卡死）属于环境问题：不判失败、不消耗修复预算，交给编排器重载预览重试。
+  if (!autoPass && !failed.length && unverifiedAuto.length) {
+    return { result: 'retry', evidence: '' };
+  }
   if (!autoPass) {
     const evidence = failed.map((r) => `[${r.criterionId}] ${r.title}（${r.method}）\n动作：${r.action}\n观察：${r.observed}`).join('\n\n');
     return { result: 'fail', evidence };

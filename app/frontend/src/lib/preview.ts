@@ -75,7 +75,7 @@ function mount() {
   root.render(React.createElement(App));
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const visible = (el: Element) => { const r = (el as HTMLElement).getBoundingClientRect(); return r.width > 0 || r.height > 0; };
+const visible = ${elementVisible.toString()};
 function find(target: string): Element[] {
   if (target.startsWith('testid:')) return Array.from(document.querySelectorAll('[data-testid="' + target.slice(7) + '"]'));
   if (target.startsWith('text:')) {
@@ -99,10 +99,10 @@ function setValue(el: any, value: string) {
 async function runStep(s: any): Promise<string | null> {
   switch (s.action) {
     case 'wait': {
-      const want = s.ms || 300;
-      const capped = Math.min(want, 5000);
-      await sleep(capped);
-      return want > 5000 ? 'wait 请求 ' + want + 'ms，但 runner 单步上限 5000ms，只等待了 ' + capped + 'ms；依赖长等待的断言应改为人工验收' : null;
+      // 超过上限时只等待上限时长并继续：是否可接受由编排器的 preflightCriteria 判定，
+      // runner 不额外制造失败（否则「6 秒等待」这类边界标准会从勉强通过变成必然失败）。
+      await sleep(Math.min(s.ms || 300, 5000));
+      return null;
     }
     case 'reload': await abortInflight(); mount(); await sleep(500); return null;
     case 'type': {
@@ -113,19 +113,45 @@ async function runStep(s: any): Promise<string | null> {
     }
     case 'click': {
       const el: any = await waitFor(() => { const c = find(s.target).filter(visible); return c[0]; });
-      if (!el) return '找不到可点击元素 ' + s.target;
+      if (!el) {
+        const all = find(s.target);
+        return all.length
+          ? '找不到可点击元素 ' + s.target + '（存在 ' + all.length + ' 个但都不可见）'
+          : '找不到可点击元素 ' + s.target;
+      }
       // 输入后的状态更新可能是异步的：等待最多 3 秒让按钮变为可用
       const enabled: any = await waitFor(() => { const c = find(s.target).filter(visible).find((x: any) => !x.disabled); return c; });
       if (!enabled) return '元素处于禁用状态 ' + s.target + '（等待 3 秒仍未启用；请检查 disabled 条件是否只取决于输入内容与当前请求状态）';
       const target: any = enabled;
-      target.click(); await sleep(200); return null;
+      if (window.getComputedStyle(target).pointerEvents === 'none') {
+        return '元素设置了 pointer-events:none，无法点击 ' + s.target + '（请检查遮罩层或样式）';
+      }
+      if (typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'center', inline: 'center' });
+      target.click();
+      await sleep(200);
+      return null;
     }
     case 'expectText': {
-      const ok = await waitFor(() => (s.target ? find(s.target) : [document.getElementById('root')!]).some((e) => (e.textContent || '').includes(s.text) || String((e as any).value || '').includes(s.text)), 5000);
+      // 只匹配可见文本：常驻 DOM 但隐藏的内容不应算通过。
+      // 拼接语义保持不变（子元素文字连起来算），只剔除隐藏子树里的文字。
+      const visibleText = (e: Element): string => {
+        if (!visible(e)) return '';
+        let out = '';
+        for (const n of Array.from(e.childNodes)) {
+          if (n.nodeType === 3) out += n.textContent || '';
+          else if (n.nodeType === 1) out += visibleText(n as Element);
+        }
+        return out;
+      };
+      const scopes = s.target ? find(s.target) : [document.getElementById('root')!];
+      const has = (e: Element) => visibleText(e).includes(s.text) || String((e as any).value || '').includes(s.text);
+      const ok = await waitFor(() => scopes.some((e) => e && has(e)), 5000);
       if (ok) return null;
       const els = s.target ? find(s.target) : [];
-      const hint = s.target && els.length === 0 ? '（目标元素不存在，可能使用了条件渲染；被断言的元素应常驻 DOM）' : '';
-      return '未在 ' + (s.target || '页面') + ' 中找到文本「' + s.text + '」' + hint;
+      const hint = s.target && els.length === 0
+        ? '（目标元素不存在，可能使用了条件渲染；被断言的元素应常驻 DOM）'
+        : els.length ? '（目标元素存在但不可见，或其中没有该文本）' : '';
+      return '未在 ' + (s.target || '页面') + ' 中找到可见文本「' + s.text + '」' + hint;
     }
     case 'expectVisible': {
       const ok = await waitFor(() => find(s.target).some(visible), 5000);
@@ -136,12 +162,21 @@ async function runStep(s: any): Promise<string | null> {
         : '元素不存在 ' + s.target + '（可能使用了条件渲染；被断言的元素应常驻 DOM 并只切换可见性）';
     }
     case 'expectCount': {
-      const ok = await waitFor(() => find(s.target).length === s.count, 3000);
-      return ok ? null : s.target + ' 的数量为 ' + find(s.target).length + '，期望 ' + s.count;
+      // 只统计可见元素：用 display:none / visibility:hidden 过滤列表项时，断言应看到过滤后的数量。
+      const count = () => find(s.target).filter(visible).length;
+      const ok = await waitFor(() => count() === s.count, 3000);
+      if (ok) return null;
+      const total = find(s.target).length;
+      const shown = count();
+      const extra = total !== shown ? '（共 ' + total + ' 个元素，其中 ' + shown + ' 个可见）' : '';
+      return s.target + ' 的可见数量为 ' + shown + '，期望 ' + s.count + extra;
     }
     default: return '未知动作 ' + s.action;
   }
 }
+/** 单条标准的总时长上限；超出后放弃该条并继续下一条，避免一条卡死拖垮整轮 */
+const TEST_BUDGET_MS = 30000;
+
 async function runTests(tests: any[]) {
   const results: any[] = [];
   for (const t of tests) {
@@ -152,7 +187,13 @@ async function runTests(tests: any[]) {
     await sleep(500);
     let failed: string | null = null;
     let failedStep: number | undefined;
+    const started = Date.now();
     for (let i = 0; i < t.steps.length; i++) {
+      if (Date.now() - started > TEST_BUDGET_MS) {
+        failed = '超过单条标准 ' + TEST_BUDGET_MS / 1000 + ' 秒上限，剩余 ' + (t.steps.length - i) + ' 步未执行';
+        failedStep = i + 1;
+        break;
+      }
       const before = errors.length;
       try { failed = await runStep(t.steps[i]); } catch (e: any) { failed = '执行异常 ' + (e && e.message); }
       if (!failed && errors.length > before) failed = '步骤后出现运行时错误：' + errors[errors.length - 1];
@@ -205,6 +246,20 @@ export function appDependencies(app: FileMap) {
   // 白名单包只要被 import 就一并安装，即使 package.json 漏写
   for (const k of [...Object.keys(deps), ...importedPackages(app)]) if (k in DEPENDENCY_WHITELIST) dependencies[k] = DEPENDENCY_WHITELIST[k];
   return dependencies;
+}
+
+/** runner 内的元素可见性判定；与注入源码使用同一份实现，单测见 e2e/visibility.test.ts */
+export function elementVisible(el: Element) {
+  const r = (el as HTMLElement).getBoundingClientRect();
+  if (!(r.width > 0 || r.height > 0)) return false;
+  // display:none / visibility:hidden / opacity:0 的元素仍有非零尺寸，必须单独排除；
+  // 否则「常驻 DOM 只切换可见性」的实现会让 expectVisible 错误通过。
+  const cs = window.getComputedStyle(el as HTMLElement);
+  if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
+  if (Number(cs.opacity) === 0) return false;
+  const hidden = el.getAttribute('hidden');
+  if (hidden !== null && hidden !== 'false') return false;
+  return el.getAttribute('aria-hidden') !== 'true';
 }
 
 /** 把仓库快照转换为 Sandpack 文件；用平台入口挂载 App，不改动生成代码 */

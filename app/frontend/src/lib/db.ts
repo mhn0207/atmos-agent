@@ -138,6 +138,8 @@ export interface Run {
   lastVerifiedSha?: string;
   lastVerifiedRevision?: number;
   verificationEpoch?: number;
+  /** 断言整轮超时（iframe 无响应）的重试次数，不消耗修复预算 */
+  verifyRetries?: number;
   generationRevision?: number;
   lastEvidence?: string;
   fixInProgress?: boolean;

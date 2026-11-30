@@ -8,6 +8,7 @@ import {
   MAX_FIX_ROUNDS, cancelRun, confirmManual, isRunActive, isWorkspaceBusy, latestRecords, previewCommit, resumeRun, short,
 } from '@/lib/orchestrator';
 import { useUI } from '@/lib/store';
+import { EXECUTING } from '@/lib/run-state';
 
 const STAGES: Stage[] = ['acceptance', 'architect', 'engineer', 'verify', 'deliver'];
 const EDIT_STAGES: Stage[] = ['engineer', 'verify', 'deliver'];
@@ -93,10 +94,12 @@ function RunCard({ run }: { run: Run }) {
         <span className="font-code truncate" title={run.failedBranch || run.branch}>{run.failedBranch || (done ? 'main' : run.branch)}</span>
         <span className="text-muted-foreground">commit</span>
         <span className="font-code text-info">{short(run.deliveredSha || run.headSha)}</span>
+        <span className="text-muted-foreground">需求修订</span>
+        <span data-testid="run-revision">{run.planRevision}</span>
       </div>
       {run.error && run.status !== 'delivered' && <p className="mt-2 rounded-md bg-destructive/10 px-2 py-1 text-[11.5px] text-destructive">{run.error}</p>}
       <div className="mt-2 flex flex-wrap gap-1.5">
-        {active && (
+        {active && EXECUTING.includes(run.status) && (
           <button disabled={!writable} data-testid="cancel-run" className="inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11.5px] hover:bg-accent" onClick={() => cancelRun(run.id)}><Square size={12} />取消</button>
         )}
         {!active && ['interrupted', 'running', 'awaiting_preview', 'needs_fix'].includes(run.status) && (
@@ -105,7 +108,7 @@ function RunCard({ run }: { run: Run }) {
             <button disabled={!writable} className="inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11.5px] hover:bg-accent disabled:opacity-40" onClick={() => cancelRun(run.id)}><X size={12} />放弃本次</button>
           </>
         )}
-        {run.source && run.status === 'awaiting_confirmation' && (
+        {run.status === 'awaiting_confirmation' && (
           <button disabled={!writable || busy} className="inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11.5px] hover:bg-accent disabled:opacity-40" onClick={() => cancelRun(run.id)}><X size={12} />放弃本次</button>
         )}
         {!busy && (run.failedBranch || (run.headSha && run.status !== 'delivered')) && (
@@ -122,7 +125,10 @@ function RunCard({ run }: { run: Run }) {
 function RecordRow({ r, run }: { r: AcceptanceRecord; run: Run }) {
   const [open, setOpen] = useState(r.verdict === 'fail');
   const writable = useUI((s) => s.writable);
-  const awaiting = run.status === 'awaiting_confirmation' && r.method === 'manual' && r.verdict === 'unverified';
+  const awaiting = run.status === 'awaiting_confirmation' && run.stage === 'verify'
+    && run.lastVerifiedSha === r.commitSha && run.lastVerifiedRevision === r.planRevision
+    && run.planRevision === r.planRevision && (run.verificationEpoch ?? 0) === (r.verificationEpoch ?? 0)
+    && r.method === 'manual' && r.verdict === 'unverified';
   const badge = r.verdict === 'pass' ? 'bg-primary/15 text-primary' : r.verdict === 'fail' ? 'bg-destructive/15 text-destructive' : 'bg-accent text-muted-foreground';
   return (
     <div className="border-b px-3 py-1.5" data-testid="acceptance-record">
@@ -143,8 +149,8 @@ function RecordRow({ r, run }: { r: AcceptanceRecord; run: Run }) {
           <div><span className="text-muted-foreground">commit：</span><span className="font-code text-info">{short(r.commitSha)}</span> · 第 {r.round} 轮</div>
           {awaiting && (
             <div className="flex gap-1.5 pt-1">
-              <button disabled={!writable} className="inline-flex h-7 items-center gap-1 rounded-lg bg-primary px-2 font-semibold text-primary-foreground" onClick={() => confirmManual(run.id, r.criterionId, true, '用户在预览中确认通过')}><Check size={12} />确认通过</button>
-              <button disabled={!writable} className="inline-flex h-7 items-center gap-1 rounded-lg border px-2" onClick={() => { const n = window.prompt(run.source ? '说明不通过的原因' : '说明不通过的原因（会交给工程师修复）'); if (n !== null) confirmManual(run.id, r.criterionId, false, n); }}><X size={12} />不通过</button>
+              <button disabled={!writable} className="inline-flex h-7 items-center gap-1 rounded-lg bg-primary px-2 font-semibold text-primary-foreground" onClick={() => confirmManual(run.id, r.id, true, '用户在预览中确认通过')}><Check size={12} />确认通过</button>
+              <button disabled={!writable} className="inline-flex h-7 items-center gap-1 rounded-lg border px-2" onClick={() => { const n = window.prompt(run.source ? '说明不通过的原因' : '说明不通过的原因（会交给工程师修复）'); if (n !== null) confirmManual(run.id, r.id, false, n); }}><X size={12} />不通过</button>
             </div>
           )}
         </div>
@@ -155,19 +161,23 @@ function RecordRow({ r, run }: { r: AcceptanceRecord; run: Run }) {
 
 function Acceptance({ run }: { run: Run }) {
   const records = useLiveQuery(() => db.records.where('runId').equals(run.id).toArray(), [run.id]) || [];
-  const rounds = [...new Set(records.map((r) => r.commitSha))];
+  const roundKey = (r: AcceptanceRecord) => [r.commitSha, r.planRevision ?? '', r.verificationEpoch ?? 0].join(':');
+  const rounds = [...new Map([...records].sort((a, b) => a.at - b.at).map((r) => [roundKey(r), r]))];
   const [sel, setSel] = useState<string | null>(null);
-  const sha = sel && rounds.includes(sel) ? sel : rounds.at(-1);
-  const shown = latestRecords(records.filter((r) => r.commitSha === sha));
+  const round = rounds.find(([k]) => k === sel) ?? rounds.at(-1);
+  const shown = latestRecords(records.filter((r) => roundKey(r) === round?.[0]));
+  const historical = round && round[1].planRevision !== undefined
+    && (round[1].commitSha !== run.lastVerifiedSha || round[1].planRevision !== run.lastVerifiedRevision
+      || (round[1].verificationEpoch ?? 0) !== (run.verificationEpoch ?? 0));
   const pass = shown.filter((r) => r.verdict === 'pass').length;
   const pending = run.criteria && !records.length;
   return (
     <div>
       <div className="panel-title">
-        <span>验收记录 {shown.length ? `${pass}/${shown.length}` : ''}</span>
+        <span>{historical ? '历史验收' : '验收记录'} {shown.length ? `${pass}/${shown.length}` : ''}</span>
         {rounds.length > 1 && (
-          <select className="rounded border bg-background px-1 text-[11px] normal-case" value={sha} onChange={(e) => setSel(e.target.value)} aria-label="选择验收轮次">
-            {rounds.map((s, i) => <option key={s} value={s}>{i === 0 ? '初次' : `修复 ${i}`} · {short(s)}</option>)}
+          <select className="rounded border bg-background px-1 text-[11px] normal-case" value={round?.[0]} onChange={(e) => setSel(e.target.value)} aria-label="选择验收轮次">
+            {rounds.map(([k, r]) => <option key={k} value={k}>修订 {r.planRevision ?? '—'} · 第 {r.round} 轮 · {short(r.commitSha)}</option>)}
           </select>
         )}
       </div>

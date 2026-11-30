@@ -44,6 +44,16 @@ function Welcome({ onOpen }: { onOpen: (id: string) => void }) {
     onOpen(id);
     void sendIdeation(id, v, fast);
   };
+  const openExample = async (id: string, guidedReplay = false) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      onOpen(await createExampleProject(id, guidedReplay));
+    } catch {
+      toast.error('打开内置演示失败，请重试。');
+      setBusy(false);
+    }
+  };
   return (
     <div className="scroll-thin h-full overflow-y-auto">
       <div className="mx-auto grid max-w-[1120px] gap-8 px-6 py-12 lg:grid-cols-[1.25fr_1fr]">
@@ -72,16 +82,16 @@ function Welcome({ onOpen }: { onOpen: (id: string) => void }) {
           </div>
         </div>
         <div className="space-y-3">
-          <div className="rounded-[10px] border bg-card p-4">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">新手引导 · 三步体验</div>
-            <ol className="mt-2 space-y-2 text-[12.5px]">
-              <li><b className="text-primary">1.</b> 打开内置示例（录制回放，不消耗模型额度），看完整闭环并得到 tag v1。</li>
-              <li><b className="text-primary">2.</b> 点「故障复现」，观察失败候选如何保留，以及 v1 为什么还能使用。</li>
-              <li><b className="text-primary">3.</b> 点「继续演示」交付筛选功能，比较 v1 和 v2，再从代码页导出 ZIP。</li>
-            </ol>
+          <div className="rounded-[10px] border border-primary/30 bg-primary/5 p-4">
+            <h2 className="text-base font-semibold">Agent 工作时，你也能改需求</h2>
+            <p className="mt-1.5 text-[12.5px] text-muted-foreground">先生成待办 v1，再在添加筛选时补一句「默认显示未完成」。继续回放就会验收并交付新版。取消后可以继续用 v1。</p>
+            <button type="button" data-testid="open-guided-replay" disabled={busy} onClick={() => openExample('todo', true)} className="mt-3 inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3 text-[12.5px] font-semibold text-primary-foreground disabled:opacity-40">
+              <Play size={13} />体验途中补充
+            </button>
+            <p className="mt-2 text-[11.5px] text-muted-foreground">内置回放 · 无需模型 Key</p>
           </div>
           {EXAMPLES.map((ex) => (
-            <button key={ex.id} data-testid="open-example" onClick={async () => onOpen(await createExampleProject(ex.id))} className="w-full rounded-[10px] border p-4 text-left hover:border-primary">
+            <button key={ex.id} data-testid="open-example" disabled={busy} onClick={() => openExample(ex.id)} className="w-full rounded-[10px] border p-4 text-left hover:border-primary disabled:opacity-40">
               <div className="flex items-center gap-2 font-semibold"><Boxes size={15} className="text-primary" />{ex.title}</div>
               <p className="mt-1 text-[12px] text-muted-foreground">{ex.desc}</p>
             </button>
@@ -110,32 +120,50 @@ export default function Index() {
   const projects = useLiveQuery(() => db.projects.orderBy('updatedAt').reverse().toArray(), []) || [];
   const project = projects.find((p) => p.id === projectId);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [readOnlyProject, setReadOnlyProject] = useState<string | null>(null);
   const [model, setModel] = useState('');
 
   useEffect(() => { getLlmSettings().then((s) => setModel(settingsLabel(s))); }, [settingsOpen]);
 
   useEffect(() => {
     const last = localStorage.getItem(LAST_KEY);
-    if (last) db.projects.get(last).then((p) => p && useUI.getState().setProject(p.id));
+    if (last) db.projects.get(last).then((p) => {
+      if (!p || useUI.getState().projectId) return;
+      useUI.getState().setWritable(false);
+      useUI.getState().setProject(p.id);
+    });
   }, []);
 
   useEffect(() => {
     if (!projectId) return;
     localStorage.setItem(LAST_KEY, projectId);
-    let first = true;
+    let released = false;
+    let writable = false;
+    useUI.getState().setWritable(false);
     const lock = acquireProjectLock(projectId, (w) => {
-      useUI.getState().setWritable(w);
-      if (w && first) { first = false; void reconcileProject(projectId).finally(() => restorePreviewToMain(projectId)); }
-      else if (!w) void restorePreviewToMain(projectId);
+      writable = w;
+      setReadOnlyProject(w ? null : projectId);
+      if (!w) useUI.getState().setWritable(false);
+      void (async () => {
+        try {
+          if (w) await reconcileProject(projectId);
+          await restorePreviewToMain(projectId);
+        } catch {
+          if (!released) toast.error('项目恢复未完成，请重新打开项目重试。');
+        } finally {
+          if (!released && writable === w && useUI.getState().projectId === projectId) useUI.getState().setWritable(w);
+        }
+      })();
     });
-    return () => lock.release();
+    return () => { released = true; lock.release(); };
   }, [projectId]);
 
   const open = (id: string | null) => {
-    if (isWorkspaceBusy()) {
+    if (isWorkspaceBusy() || useUI.getState().ideating) {
       toast.error('当前运行结束后可以切换项目。');
       return;
     }
+    if (id !== projectId) useUI.getState().setWritable(false);
     useUI.getState().setProject(id);
     if (!id) localStorage.removeItem(LAST_KEY);
   };
@@ -143,7 +171,7 @@ export default function Index() {
     if (!project || isWorkspaceBusy() || !window.confirm(`删除项目「${project.name}」？本地仓库与记录都会清除。`)) return;
     const id = project.id;
     open(null);
-    await Promise.all([db.projects.delete(id), db.messages.where('projectId').equals(id).delete(), db.runs.where('projectId').equals(id).delete(), db.records.where('projectId').equals(id).delete(), db.events.where('projectId').equals(id).delete(), db.calls.where('projectId').equals(id).delete(), db.drafts.delete(id)]);
+    await Promise.all([db.projects.delete(id), db.messages.where('projectId').equals(id).delete(), db.runs.where('projectId').equals(id).delete(), db.records.where('projectId').equals(id).delete(), db.events.where('projectId').equals(id).delete(), db.calls.where('projectId').equals(id).delete(), db.drafts.delete(id), db.chatDrafts.delete(id)]);
     indexedDB.deleteDatabase(`atoms-${id}`);
   };
 
@@ -176,7 +204,7 @@ export default function Index() {
           </button>
         </div>
       </header>
-      {projectId && !writable && (
+      {projectId && !writable && readOnlyProject === projectId && (
         <div className="flex items-center gap-2 border-b bg-warning/15 px-3 py-1.5 text-[12px] text-warning">
           <Lock size={13} />该项目正在另一个标签页中编辑，当前标签页为只读模式；关闭另一个标签页后会自动切换为可写。
         </div>
@@ -186,7 +214,7 @@ export default function Index() {
       ) : (
         <main className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[minmax(340px,30%)_minmax(240px,22%)_minmax(420px,1fr)]">
           <section className="min-h-0 border-b lg:border-b-0 lg:border-r" aria-label="对话与方案">
-            <ChatPanel projectId={project.id} />
+            <ChatPanel key={project.id} projectId={project.id} />
           </section>
           <section className="min-h-[50vh] border-b lg:min-h-0 lg:border-b-0 lg:border-r" aria-label="运行与验收">
             <RunPanel projectId={project.id} />

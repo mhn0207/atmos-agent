@@ -1,20 +1,22 @@
-import type { ZodType } from 'zod';
+import { z, type ZodType } from 'zod';
+import { liveQuery } from 'dexie';
 import {
-  AcceptanceSchema, ArchSchema, IdeationSchema, LOCAL_RELAY_APP_NOTE, acceptancePrompt, architectPrompt, engineerPrompt, engineerTask, fixTask,
+  AcceptanceSchema, ArchSchema, CriterionSchema, IdeationSchema, LOCAL_RELAY_APP_NOTE, RuleReplacementSchema, acceptancePrompt, architectPrompt, engineerPrompt, engineerTask, fixTask,
   parseWith, productIdeationPrompt, protocolRetry, type ArchSpec, type Criterion, type PlanSpec,
 } from './agents';
 import { bridge } from './bridge';
 import { parseChangeSet, validateChangeSet } from './changeset';
 import {
-  addEvent, addMessage, db, getLlmSettings, uid, type AcceptanceRecord, type Draft, type Run, type RunStatus, type Stage,
+  addEvent, addMessage, db, getLlmSettings, uid, type AcceptanceRecord, type CallRecord, type ChatMessage, type Draft, type Run, type RunEvent, type Stage,
 } from './db';
-import { REPLAYS, EXAMPLES } from './examples';
-import { ATOMS_AI_FILE, isEditableAppFile } from './capabilities';
+import { REPLAYS, EXAMPLES, TODO_DEFAULT_ACTIVE } from './examples';
+import { ATOMS_AI_FILE, CAPABILITIES_JSON, isEditableAppFile } from './capabilities';
 import { GitWorkspace, appFiles, applyOps, type FileMap, type FileOp } from './gitws';
 import { LlmError, callWithRetry, usesLocalRelay, type ChatMsg } from './llm';
 import { useUI } from './store';
 import type { PreviewTag } from './preview';
 import { selectionContext } from './visual-edit';
+import { OPEN_RUN, EXECUTING, admitSupplement, canWriteProject, clearChatDraft, latestRun, pendingSupplements, returnSupplements } from './run-state';
 
 export const MAX_FIX_ROUNDS = 3;
 export const RELOAD_LIMITATION = '｜限制：reload 通过卸载并重新挂载 App 模拟刷新，localStorage 保留，但模块级变量不会重置，并非真实页面重载';
@@ -27,10 +29,12 @@ class ProtocolError extends Error {
 }
 
 const controllers = new Map<string, AbortController>();
+const candidateWrites = new Map<string, Promise<string>>();
+const stopping = new Set<string>();
 export const isRunActive = (runId: string) => controllers.has(runId);
 let writingWorkspace = false;
 
-export const isWorkspaceBusy = () => writingWorkspace || controllers.size > 0;
+export const isWorkspaceBusy = () => writingWorkspace || controllers.size > 0 || stopping.size > 0;
 
 async function withWorkspaceWrite<T>(action: () => Promise<T>): Promise<T | undefined> {
   if (isWorkspaceBusy()) return;
@@ -55,10 +59,53 @@ async function patchRun(id: string, p: Partial<Run>) {
   await db.runs.update(id, p);
   return getRun(id);
 }
-async function checkpoint(run: Run, stage: Stage, note: string, extra: Partial<Run> = {}) {
-  const cps = [...(run.checkpoints || []), { stage, at: Date.now(), note }];
-  await addEvent({ projectId: run.projectId, runId: run.id, type: 'stage', text: `检查点 · ${note}` });
-  return patchRun(run.id, { ...extra, checkpoints: cps });
+async function activeRun(run: Pick<Run, 'id' | 'planRevision'>) {
+  const current = await getRun(run.id);
+  if (!EXECUTING.includes(current.status) || current.planRevision !== run.planRevision) throw new CancelledError();
+  return current;
+}
+
+function updateActiveRun(run: Run, changes: Partial<Run>) {
+  return db.transaction('rw', db.runs, async () => {
+    await activeRun(run);
+    return patchRun(run.id, changes);
+  });
+}
+
+function addRunEvent(run: Run, event: Pick<RunEvent, 'type' | 'text' | 'agent'>) {
+  return db.transaction('rw', [db.runs, db.events], async () => {
+    await activeRun(run);
+    await addEvent({ ...event, projectId: run.projectId, runId: run.id });
+  });
+}
+
+function checkpoint(run: Run, stage: Stage, note: string, extra: Partial<Run> = {},
+  message?: Pick<ChatMessage, 'agent' | 'content' | 'kind' | 'options'>) {
+  return db.transaction('rw', [db.runs, db.events, db.messages, db.projects], async () => {
+    const current = await activeRun(run);
+    await addEvent({ projectId: run.projectId, runId: run.id, type: 'stage', text: `检查点 · ${note}` });
+    const added = message && await addMessage({ ...message, projectId: run.projectId, runId: run.id, role: 'agent' });
+    return patchRun(run.id, {
+      ...extra, ...(message?.kind === 'change_request' && added ? { changeRequestMessageId: added.id } : {}),
+      checkpoints: [...current.checkpoints, { stage, at: Date.now(), note }],
+    });
+  });
+}
+
+async function commitCandidate(run: Run, parent: string | null, files: FileMap, message: string) {
+  const write = (async () => {
+    await activeRun(run);
+    const ws = new GitWorkspace(run.projectId);
+    const sha = await ws.commitSnapshot(run.branch, parent, files, message);
+    await ws.flush();
+    return sha;
+  })();
+  candidateWrites.set(run.id, write);
+  try {
+    return await write;
+  } finally {
+    candidateWrites.delete(run.id);
+  }
 }
 function ensureActive(signal?: AbortSignal) {
   if (signal?.aborted) throw new CancelledError('已取消');
@@ -68,12 +115,29 @@ function ensureActive(signal?: AbortSignal) {
 /* Agent 调用                                                          */
 /* ------------------------------------------------------------------ */
 
-interface CallCtx { projectId: string; runId: string; stage: string; agent: string; signal?: AbortSignal; replayText?: string }
+interface CallCtx { projectId: string; runId: string; stage: string; agent: string; signal?: AbortSignal; replayText?: string; planRevision?: number }
+
+function addCall(ctx: CallCtx, record: Omit<CallRecord, 'id' | 'runId' | 'projectId' | 'stage' | 'agent' | 'createdAt'>) {
+  return db.transaction('rw', [db.runs, db.calls], async () => {
+    ensureActive(ctx.signal);
+    if (ctx.planRevision !== undefined) await activeRun({ id: ctx.runId, planRevision: ctx.planRevision });
+    await db.calls.add({ ...record, runId: ctx.runId, projectId: ctx.projectId, stage: ctx.stage, agent: ctx.agent, id: uid('c_'), createdAt: Date.now() });
+  });
+}
 
 async function agentCall(ctx: CallCtx, messages: ChatMsg[], maxTokens: number, toUi: 'stream' | 'ideation' = 'stream'): Promise<string> {
+  ensureActive(ctx.signal);
+  if (ctx.planRevision !== undefined) {
+    await activeRun({ id: ctx.runId, planRevision: ctx.planRevision });
+    ensureActive(ctx.signal);
+  }
   const ui = useUI.getState();
   if (toUi === 'stream') ui.streamStart({ runId: ctx.runId, agent: ctx.agent, stage: ctx.stage });
-  const append = (d: string) => (toUi === 'stream' ? useUI.getState().streamAppend(d) : useUI.getState().setIdeation(useUI.getState().ideationText + d, true));
+  const append = (d: string) => {
+    if (ctx.signal?.aborted) return;
+    if (toUi === 'stream') useUI.getState().streamAppend(d);
+    else useUI.getState().setIdeation(useUI.getState().ideationText + d, true);
+  };
   const started = performance.now();
 
   if (ctx.replayText !== undefined) {
@@ -83,27 +147,31 @@ async function agentCall(ctx: CallCtx, messages: ChatMsg[], maxTokens: number, t
       append(text.slice(i, i + 220));
       await sleep(12);
     }
-    await db.calls.add({
-      id: uid('c_'), runId: ctx.runId, projectId: ctx.projectId, stage: ctx.stage, agent: ctx.agent, model: '录制回放', provider: 'replay',
-      requestId: 'replay', usage: null, usageSource: 'unknown', ttftMs: 0, durationMs: Math.round(performance.now() - started), ok: true, createdAt: Date.now(),
+    ensureActive(ctx.signal);
+    await addCall(ctx, {
+      model: '录制回放', provider: 'replay', requestId: 'replay', usage: null, usageSource: 'unknown',
+      ttftMs: 0, durationMs: Math.round(performance.now() - started), ok: true,
     });
     return text;
   }
 
   const settings = await getLlmSettings();
+  ensureActive(ctx.signal);
   const model = settings.provider === 'custom' ? settings.custom.model : settings.builtinModel;
   await addEvent({ projectId: ctx.projectId, runId: ctx.runId, type: 'call', agent: ctx.agent, text: `${ctx.agent} 调用模型 ${model}（${settings.provider === 'custom' ? '自定义接口' : '平台内置'}）` });
   try {
+    ensureActive(ctx.signal);
     const r = await callWithRetry(settings, messages, maxTokens, {
       signal: ctx.signal,
       onDelta: append,
-      onReasoning: (d) => toUi === 'stream' && useUI.getState().reasoningAppend(d),
+      onReasoning: (d) => toUi === 'stream' && !ctx.signal?.aborted && useUI.getState().reasoningAppend(d),
       onRetry: (n, e) => { addEvent({ projectId: ctx.projectId, runId: ctx.runId, type: 'retry', text: `环境错误（${e.code}）：${e.message}，第 ${n}/2 次退避重试，不消耗修复预算` }); },
     });
-    await db.calls.add({
-      id: uid('c_'), runId: ctx.runId, projectId: ctx.projectId, stage: ctx.stage, agent: ctx.agent, model: r.model, provider: settings.provider,
+    ensureActive(ctx.signal);
+    await addCall(ctx, {
+      model: r.model, provider: settings.provider,
       upstreamModel: r.upstreamModel ?? null, servedBy: r.provider ?? null,
-      requestId: r.requestId, usage: r.usage, usageSource: r.usageSource, ttftMs: r.ttftMs, durationMs: r.durationMs, ok: true, createdAt: Date.now(),
+      requestId: r.requestId, usage: r.usage, usageSource: r.usageSource, ttftMs: r.ttftMs, durationMs: r.durationMs, ok: true,
     });
     await addEvent({
       projectId: ctx.projectId, runId: ctx.runId, type: 'call', agent: ctx.agent,
@@ -113,11 +181,11 @@ async function agentCall(ctx: CallCtx, messages: ChatMsg[], maxTokens: number, t
     return r.content;
   } catch (e) {
     const err = e instanceof LlmError ? e : new LlmError('network', String((e as Error)?.message || e));
-    await db.calls.add({
-      id: uid('c_'), runId: ctx.runId, projectId: ctx.projectId, stage: ctx.stage, agent: ctx.agent, model, provider: settings.provider,
-      requestId: '', usage: null, usageSource: 'unknown', ttftMs: null, durationMs: Math.round(performance.now() - started), ok: false, error: `${err.code}: ${err.message}`, createdAt: Date.now(),
+    if (e instanceof CancelledError || err.code === 'aborted' || ctx.signal?.aborted) throw new CancelledError('已取消');
+    await addCall(ctx, {
+      model, provider: settings.provider, requestId: '', usage: null, usageSource: 'unknown', ttftMs: null,
+      durationMs: Math.round(performance.now() - started), ok: false, error: `${err.code}: ${err.message}`,
     });
-    if (err.code === 'aborted' || ctx.signal?.aborted) throw new CancelledError('已取消');
     throw err;
   }
 }
@@ -172,31 +240,44 @@ export async function deliveredContext(projectId: string) {
 /* 产品构思                                                            */
 /* ------------------------------------------------------------------ */
 
-export async function sendIdeation(projectId: string, text: string, fast = false) {
+export async function sendIdeation(projectId: string, text: string, fast = false, composer?: { expectedRunId?: string; draftId?: string }) {
   const ui = useUI.getState();
-  await addMessage({ projectId, role: 'user', content: text });
-  const project = await db.projects.get(projectId);
-  if (!project) return;
-  const delivered = project.currentVersion > 0 ? await deliveredContext(projectId) : null;
-  const draft = await db.drafts.get(projectId);
-  const history = (await db.messages.where('projectId').equals(projectId).sortBy('createdAt'))
-    .filter((m) => m.role === 'user' || (m.role === 'agent' && m.agent === 'product' && m.kind === 'text') || m.kind === 'summary' || m.kind === 'change_request')
-    .slice(-16)
-    .map<ChatMsg>((m) => (m.role === 'user' ? { role: 'user', content: m.content } : { role: 'assistant', content: m.raw || m.content }));
-  const localRelay = usesLocalRelay(await getLlmSettings());
-  let system = productIdeationPrompt(fast || project.mode === 'fast', localRelay);
-  if (delivered?.plan) system += `\n\n## 增量版本\n当前已交付 v${project.currentVersion}，方案如下：${JSON.stringify(delivered.plan)}\n用户的新需求在已有代码上增量实现：输出更新后的完整 plan（保留已交付功能，scope 追加新功能并在开头写明本版目标），roadmap 去掉已完成项。`;
-  if (draft && draft.status === 'draft') system += `\n\n## 当前方案卡（修订 ${draft.revision}${draft.editedByUser ? '，用户手动编辑过，以此为准' : ''}）\n${JSON.stringify(draft.plan)}`;
-
+  if (composer) {
+    const accepted = await db.transaction('rw', [db.runs, db.messages, db.projects, db.chatDrafts], async () => {
+      const latest = await latestRun(projectId);
+      if (!canWriteProject(projectId) || useUI.getState().ideating || isWorkspaceBusy()
+        || latest?.id !== composer.expectedRunId || (latest && OPEN_RUN.includes(latest.status))) return false;
+      await addMessage({ projectId, role: 'user', content: text });
+      await clearChatDraft(projectId, composer.draftId);
+      return true;
+    });
+    if (!accepted) return false;
+  } else {
+    await addMessage({ projectId, role: 'user', content: text });
+  }
   ui.setIdeation('', true);
   const ctx: CallCtx = { projectId, runId: `ideation-${projectId}`, stage: 'ideation', agent: '产品' };
   try {
+    const project = await db.projects.get(projectId);
+    if (!project) return false;
+    const delivered = project.currentVersion > 0 ? await deliveredContext(projectId) : null;
+    const draft = await db.drafts.get(projectId);
+    const history = (await db.messages.where('projectId').equals(projectId).sortBy('createdAt'))
+      .filter((m) => !m.supplementStatus && !m.supplementMessageId
+        && (m.role === 'user' || (m.role === 'agent' && m.agent === 'product' && m.kind === 'text') || m.kind === 'summary' || m.kind === 'change_request'))
+      .slice(-16)
+      .map<ChatMsg>((m) => (m.role === 'user' ? { role: 'user', content: m.content } : { role: 'assistant', content: m.raw || m.content }));
+    const localRelay = usesLocalRelay(await getLlmSettings());
+    let system = productIdeationPrompt(fast || project.mode === 'fast', localRelay);
+    if (delivered?.plan) system += `\n\n## 增量版本\n当前已交付 v${project.currentVersion}，方案如下：${JSON.stringify(delivered.plan)}\n用户的新需求在已有代码上增量实现：输出更新后的完整 plan（保留已交付功能，scope 追加新功能并在开头写明本版目标），roadmap 去掉已完成项。`;
+    if (draft && draft.status === 'draft') system += `\n\n## 当前方案卡（修订 ${draft.revision}${draft.editedByUser ? '，用户手动编辑过，以此为准' : ''}）\n${JSON.stringify(draft.plan)}`;
+
     const { data, raw } = await agentJson(ctx, IdeationSchema, [{ role: 'system', content: system }, ...history], 6000, 'ideation');
     await addMessage({ projectId, role: 'agent', agent: 'product', kind: 'text', content: data.reply, options: (data.options || []).filter((o) => o.label).map((o) => ({ label: o.label as string, impact: o.impact })), raw });
     if (data.ready && data.plan) {
       if (localRelay) await addMessage({ projectId, role: 'system', kind: 'text', content: `提示：${LOCAL_RELAY_APP_NOTE}如需真实模型回复，可在方案卡中改选“真实模型”档（需平台内置 AI 可用）。` });
       const kind = project.currentVersion > 0 ? 'incremental' : 'initial';
-      const userTexts = (await db.messages.where('projectId').equals(projectId).sortBy('createdAt')).filter((m) => m.role === 'user').slice(-3).map((m) => m.content);
+      const userTexts = (await db.messages.where('projectId').equals(projectId).sortBy('createdAt')).filter((m) => m.role === 'user' && !m.supplementStatus).slice(-3).map((m) => m.content);
       const next: Draft = {
         projectId, revision: (draft?.revision || 0) + 1, plan: data.plan, status: 'draft', kind,
         runGoal: kind === 'incremental' ? userTexts.slice(-1).join('；') : userTexts.join('；'),
@@ -216,6 +297,7 @@ export async function sendIdeation(projectId: string, text: string, fast = false
   } finally {
     useUI.getState().setIdeation('', false);
   }
+  return true;
 }
 
 export function providerLabel(p?: string | null) {
@@ -251,10 +333,9 @@ export async function confirmDraft(projectId: string) {
   return withWorkspaceWrite(async () => {
     const d = await db.drafts.get(projectId);
     if (!d || d.status !== 'draft') return;
-    const pendingEdit = await db.runs.where('projectId').equals(projectId)
-      .filter((r) => !!r.source && r.status === 'awaiting_confirmation').first();
-    if (pendingEdit) {
-      await addMessage({ projectId, role: 'system', kind: 'error', content: '请先完成或取消当前修改的人工验收。' });
+    const pending = await latestRun(projectId);
+    if (pending && OPEN_RUN.includes(pending.status)) {
+      await addMessage({ projectId, role: 'system', kind: 'error', content: '请先完成或取消当前运行。' });
       return;
     }
     await db.drafts.put({ ...d, status: 'confirmed', updatedAt: Date.now() });
@@ -264,10 +345,11 @@ export async function confirmDraft(projectId: string) {
 }
 
 /** 从内置示例创建项目（录制回放） */
-export async function createExampleProject(exampleId: string) {
+export async function createExampleProject(exampleId: string, guidedReplay = false) {
   const ex = EXAMPLES.find((e) => e.id === exampleId)!;
   const id = uid('p_');
-  await db.projects.add({ id, name: ex.plan.title, createdAt: Date.now(), updatedAt: Date.now(), currentVersion: 0, mode: 'ideation', example: ex.id, scopedPreviewStorage: true });
+  await db.projects.add({ id, name: guidedReplay ? `${ex.plan.title} · 途中补充` : ex.plan.title, createdAt: Date.now(), updatedAt: Date.now(),
+    currentVersion: 0, mode: 'ideation', example: ex.id, guidedReplay, scopedPreviewStorage: true });
   await addMessage({ projectId: id, role: 'user', content: ex.prompt });
   await addMessage({ projectId: id, role: 'agent', agent: 'product', kind: 'text', content: ex.reply });
   await db.drafts.put({ projectId: id, revision: 1, plan: ex.plan, status: 'draft', kind: 'initial', runGoal: ex.prompt, baseVersion: 0, editedByUser: false, replay: ex.replay, updatedAt: Date.now() });
@@ -283,6 +365,8 @@ export async function startExampleFollowUp(projectId: string, replay: string) {
     const followUp = EXAMPLES.find((example) => example.id === project?.example)?.followUps?.find((item) => item.replay === replay);
     const draft = await db.drafts.get(projectId);
     if (project?.currentVersion !== 1 || !followUp || draft?.status !== 'confirmed') return;
+    const run = await latestRun(projectId);
+    if (run && OPEN_RUN.includes(run.status)) return;
 
     const ws = new GitWorkspace(projectId);
     if (await ws.resolve('main') !== await ws.resolve('v1')) return;
@@ -305,13 +389,14 @@ async function startRun(projectId: string, draft: Draft) {
   const baseSha = hasMain ? await ws.resolve('main') : null;
   const version = await nextVersion(ws);
   const id = 'r' + uid().slice(0, 8);
+  const replayPaused = draft.replay === 'todo-v2' && (await db.projects.get(projectId))?.guidedReplay;
   const run: Run = {
     id, projectId, version, kind: hasMain ? 'incremental' : 'initial', baseSha, baseVersion: draft.baseVersion,
     branch: `candidate/v${version}/${id}`, status: 'running', stage: 'acceptance', plan: draft.plan, planRevision: draft.revision,
-    goal: draft.runGoal || draft.plan.goal, fixRound: 0, checkpoints: [], replay: draft.replay, startedAt: Date.now(),
+    goal: draft.runGoal || draft.plan.goal, fixRound: 0, checkpoints: [], replay: draft.replay, replayPaused, startedAt: Date.now(),
   };
-  await db.runs.add(run);
   if (baseSha) await ws.setBranch(run.branch, baseSha);
+  await db.runs.add(run);
   await addEvent({ projectId, runId: id, type: 'info', agent: '编排器', text: `创建 run ${id}：v${version}，候选分支 ${run.branch}，基于 ${baseSha ? `main@${short(baseSha)}` : '空仓库'}，方案修订 ${draft.revision}` });
   useUI.getState().bumpGit();
   void driveRun(id);
@@ -343,7 +428,7 @@ async function submitSnapshotEdit(projectId: string, baseSha: string, edit: Snap
     }
     const project = await db.projects.get(projectId);
     const pending = await db.runs.where('projectId').equals(projectId)
-      .filter((r) => ['awaiting_confirmation', 'interrupted', 'running', 'awaiting_preview', 'needs_fix'].includes(r.status)).first();
+      .filter((r) => OPEN_RUN.includes(r.status)).first();
     if (pending) throw new Error('请先完成或放弃项目中尚未结束的运行。');
 
     const context = await deliveredContext(projectId);
@@ -383,42 +468,131 @@ async function submitSnapshotEdit(projectId: string, baseSha: string, edit: Snap
   return id;
 }
 
-export async function cancelRun(runId: string) {
-  controllers.get(runId)?.abort();
-  bridge.cancelAll();
-  const run = await getRun(runId);
-  if (!controllers.has(runId)) await finalizeStop(run, 'cancelled', '用户取消');
+export async function submitSupplement(projectId: string, expectedRunId: string, messageId: string, text: string) {
+  const accepted = await admitSupplement(projectId, expectedRunId, messageId, text);
+  if (accepted) await wakeManualSupplement(expectedRunId);
+  return accepted;
 }
 
-async function finalizeStop(run: Run, status: RunStatus, reason: string) {
+export function continueGuidedReplay(runId: string) {
+  return db.transaction('rw', db.runs, async () => {
+    const run = await getRun(runId);
+    if (!canWriteProject(run.projectId) || run.replay !== 'todo-v2' || !run.replayPaused
+      || run.status !== 'running' || run.stage !== 'engineer') return;
+    await patchRun(runId, { replayPaused: false });
+  });
+}
+
+async function waitForGuidedReplay(run: Run, signal: AbortSignal) {
+  if (!run.replayPaused || run.replay !== 'todo-v2') return;
+  ensureActive(signal);
+  let cleanup = () => {};
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const abort = () => reject(new CancelledError());
+      signal.addEventListener('abort', abort, { once: true });
+      const subscription = liveQuery(() => db.runs.get(run.id)).subscribe({
+        next(current) {
+          if (current?.status !== 'running') abort();
+          else if (!current.replayPaused) resolve();
+        },
+        error: reject,
+      });
+      cleanup = () => {
+        signal.removeEventListener('abort', abort);
+        subscription.unsubscribe();
+      };
+    });
+  } finally {
+    cleanup();
+  }
+}
+
+async function wakeManualSupplement(runId: string) {
+  if (isRunActive(runId)) return;
+  const run = await getRun(runId);
+  if (run.status !== 'awaiting_confirmation' || run.stage !== 'verify' || run.changeRequest) return;
+  const started = await db.transaction('rw', [db.runs, db.messages], async () => {
+    const current = await getRun(runId);
+    if (current.status !== 'awaiting_confirmation' || current.stage !== 'verify' || current.changeRequest
+      || hasCurrentVerification(current)) return false;
+    await patchRun(runId, { status: 'running' });
+    return true;
+  });
+  if (started) void driveRun(runId);
+}
+
+export async function cancelRun(runId: string) {
+  const run = await db.transaction('rw', [db.runs, db.messages, db.chatDrafts], async () => {
+    const current = await getRun(runId);
+    if (!canWriteProject(current.projectId) || !OPEN_RUN.includes(current.status)
+      || current.status === 'delivering' || current.status === 'stopping') return;
+    await returnSupplements(current.projectId, await pendingSupplements(runId));
+    return patchRun(runId, { status: 'stopping', error: undefined, supplementProposal: undefined, changeRequest: null });
+  });
+  if (!run) return false;
+  stopping.add(runId);
+  try {
+    controllers.get(runId)?.abort();
+    if (bridge.expected?.runId === runId) {
+      bridge.expect(null);
+      bridge.cancelAll();
+    }
+    if (useUI.getState().stream?.runId === runId) useUI.getState().streamEnd();
+    await finalizeStop(run, '用户取消');
+  } catch (error) {
+    await patchRun(runId, { error: '停止流程暂停：' + (error as Error).message + '。重新打开项目以恢复。' });
+  } finally {
+    controllers.delete(runId);
+    stopping.delete(runId);
+    useUI.getState().bumpGit();
+  }
+  return true;
+}
+
+async function finalizeStop(run: Run, reason: string) {
+  await candidateWrites.get(run.id)?.catch(() => undefined);
   const ws = new GitWorkspace(run.projectId);
   let failedBranch: string | undefined;
+  let headSha = run.headSha;
   const branches = await ws.listBranches();
-  if (run.headSha && branches.includes(run.branch)) {
-    failedBranch = `failed/v${run.version}/${run.id}`;
-    await ws.setBranch(failedBranch, await ws.resolve(run.branch));
+  const artifact = 'failed/v' + run.version + '/' + run.id;
+  if (branches.includes(run.branch)) {
+    const head = await ws.resolve(run.branch);
+    if (head !== run.baseSha) {
+      headSha = head;
+      failedBranch = artifact;
+      await ws.setBranch(failedBranch, head);
+    }
     await ws.deleteBranch(run.branch);
-  } else if (branches.includes(run.branch)) {
-    await ws.deleteBranch(run.branch);
+  } else if (branches.includes(artifact)) {
+    failedBranch = artifact;
+    headSha = await ws.resolve(artifact);
   }
-  await patchRun(run.id, { status, error: reason, failedBranch, endedAt: Date.now(), wallMs: Date.now() - run.startedAt });
-  await addEvent({ projectId: run.projectId, runId: run.id, type: 'error', text: `run ${status === 'cancelled' ? '已取消' : '失败'}：${reason}${failedBranch ? `，候选产物保留在 ${failedBranch}` : ''}；main 未改变` });
+  await ws.flush();
   await restorePreviewToMain(run.projectId);
-  useUI.getState().bumpGit();
+  if (useUI.getState().projectId === run.projectId) useUI.getState().setRightTab('preview');
+  await db.transaction('rw', [db.runs, db.events], async () => {
+    await patchRun(run.id, { status: 'cancelled', error: reason, headSha, failedBranch, endedAt: Date.now(), wallMs: Date.now() - run.startedAt });
+    await addEvent({ projectId: run.projectId, runId: run.id, type: 'info', text: '运行已取消，已恢复当前版本' });
+  });
 }
 
 export async function restorePreviewToMain(projectId: string) {
   const ws = new GitWorkspace(projectId);
-  if (!(await ws.hasCommits())) return;
+  if (!(await ws.hasCommits())) {
+    if (useUI.getState().projectId === projectId) useUI.getState().clearPreview();
+    return;
+  }
   const sha = await ws.resolve('main');
   const files = await ws.readTree(sha);
   const tags = (await ws.tagMap())[sha] || [];
   await showMainPreview(projectId, sha, files, tags);
 }
 
-async function showMainPreview(projectId: string, sha: string, files: FileMap, tags: string[]) {
+async function showMainPreview(projectId: string, sha: string, files: FileMap, tags: string[], onlyWhenIdle = false) {
   const project = await db.projects.get(projectId);
-  if (useUI.getState().projectId !== projectId) return;
+  if (useUI.getState().projectId !== projectId || (onlyWhenIdle && isWorkspaceBusy())) return;
   bridge.expect(null);
   useUI.getState().showPreview({
     tag: { runId: 'view', sha, sessionId: uid('s') }, files,
@@ -430,99 +604,272 @@ async function showMainPreview(projectId: string, sha: string, files: FileMap, t
 
 export async function resumeRun(runId: string) {
   return withWorkspaceWrite(async () => {
-    const run = await getRun(runId);
-    const ws = new GitWorkspace(run.projectId);
-    const branches = await ws.listBranches();
-    if (run.source === 'visual-edit' && await ws.resolve('main') !== run.baseSha) {
+    const run = await db.transaction('rw', [db.runs, db.messages], async () => {
+      const current = await getRun(runId);
+      if (!canWriteProject(current.projectId) || (await latestRun(current.projectId))?.id !== runId
+        || ![...EXECUTING, 'interrupted'].includes(current.status)) return;
+      for (const m of await pendingSupplements(runId)) {
+        if (m.supplementStatus === 'applying') await db.messages.update(m.id, { supplementStatus: 'queued' });
+      }
+      return patchRun(runId, { status: 'running', error: undefined });
+    });
+    if (!run) return;
+    if (run.source === 'visual-edit' && await new GitWorkspace(run.projectId).resolve('main') !== run.baseSha) {
       await failRun(run, '当前版本已变更，请在当前版本重新圈选');
       return;
     }
-    if (!branches.includes(run.branch) && run.baseSha) await ws.setBranch(run.branch, run.baseSha);
-    await addEvent({ projectId: run.projectId, runId, type: 'info', text: `从检查点继续：${run.checkpoints.at(-1)?.note || '起点'}` });
-    await patchRun(runId, { status: 'running', error: undefined });
+    await addEvent({ projectId: run.projectId, runId, type: 'info', text: '从检查点继续：' + (run.checkpoints.at(-1)?.note || '起点') });
     void driveRun(runId);
   });
 }
 
 async function driveRun(runId: string) {
+  if (isRunActive(runId)) return;
   const ac = new AbortController();
   controllers.set(runId, ac);
   const signal = ac.signal;
+  useUI.getState().bumpGit();
   try {
-    let run = await patchRun(runId, { status: 'running' });
-    if (!run.criteria) run = await stageAcceptance(run, signal);
-    if (!run.arch) {
-      run = await stageArchitect(run, signal);
-      if (run.status === 'awaiting_confirmation') return;
-    }
-    if (!run.headSha) run = run.source === 'code-edit' ? await stageCodeEdit(run, signal) : await stageEngineer(run, signal);
     for (;;) {
       ensureActive(signal);
-      run = await getRun(runId);
+      let run = await getRun(runId);
+      await activeRun(run);
+      // A step can finish while a supplement is being saved. Recheck at each boundary.
+      if (run.criteria && !run.replayPaused) {
+        run = await applySupplements(run, signal);
+        if (run.status === 'awaiting_confirmation') return;
+      }
+      if (!run.criteria) {
+        if ((await stageAcceptance(run, signal)).status === 'awaiting_confirmation') return;
+        continue;
+      }
+      if (!run.arch) {
+        if ((await stageArchitect(run, signal)).status === 'awaiting_confirmation') return;
+        continue;
+      }
+      if (!run.headSha || (run.generationRevision ?? run.planRevision) !== run.planRevision) {
+        if (run.source === 'code-edit') await stageCodeEdit(run, signal);
+        else await stageEngineer(run, signal);
+        continue;
+      }
       if (run.fixInProgress) {
         const ok = await stageFix(run, signal);
         if (!ok) {
-          run = await getRun(runId);
-          if (run.fixRound >= MAX_FIX_ROUNDS) return await failRun(run, '修复预算（3 轮）用尽：工程师输出未通过协议校验');
-          await patchRun(runId, { fixRound: run.fixRound + 1 });
+          run = await activeRun(run);
+          if ((await pendingSupplements(run.id)).length) continue;
+          if (run.fixRound >= MAX_FIX_ROUNDS) {
+            if (await failRun(run, '修复预算（3 轮）用尽：工程师输出未通过协议校验')) return;
+          } else {
+            await updateActiveRun(run, { fixRound: run.fixRound + 1 });
+          }
         }
         continue;
       }
-      const v = await stageVerify(run, signal);
-      run = await getRun(runId);
-      if (v.result === 'pass') return await deliver(run);
-      if (v.result === 'manual') {
-        await patchRun(runId, { status: 'awaiting_confirmation', stage: 'verify' });
-        await addMessage({ projectId: run.projectId, role: 'agent', agent: 'tester', kind: 'text', runId, content: '自动检查全部通过，还有必须人工确认的验收项。请在「验收」面板逐条确认后交付。' });
-        return;
+      const result = await stageVerify(run, signal);
+      run = await activeRun(run);
+      if (result.result === 'stale') continue;
+      if (result.result === 'pass') {
+        if (await deliver(run)) return;
+        continue;
       }
-      if (run.source === 'code-edit') return await failRun(run, '手动修改未通过验收，可继续编辑后重新提交');
-      if (run.source === 'visual-edit') return await failRun(run, '圈选修改未通过验收，可重新圈选后再试');
-      if (run.fixRound >= MAX_FIX_ROUNDS) return await failRun(run, `修复预算（${MAX_FIX_ROUNDS} 轮）用尽，验收仍未通过`);
+      if (result.result === 'manual') {
+        const waiting = await db.transaction('rw', [db.runs, db.messages, db.projects], async () => {
+          const current = await activeRun(run);
+          if (!hasCurrentVerification(current) || (await pendingSupplements(runId)).length) return false;
+          await patchRun(runId, { status: 'awaiting_confirmation', stage: 'verify' });
+          await addMessage({ projectId: run.projectId, role: 'agent', agent: 'tester', kind: 'text', runId, content: '自动检查全部通过，还有必须人工确认的验收项。请在「验收」面板逐条确认后交付。' });
+          return true;
+        });
+        if (waiting) return;
+        continue;
+      }
+      if ((await pendingSupplements(run.id)).length) continue;
+      const exhausted = run.fixRound >= MAX_FIX_ROUNDS;
+      if (run.source || exhausted) {
+        const reason = run.source === 'code-edit' ? '手动修改未通过验收，可继续编辑后重新提交'
+          : run.source === 'visual-edit' ? '圈选修改未通过验收，可重新圈选后再试'
+            : '修复预算（' + MAX_FIX_ROUNDS + ' 轮）用尽，验收仍未通过';
+        if (await failRun(run, reason)) return;
+        continue;
+      }
       const round = run.fixRound + 1;
-      await patchRun(runId, { status: 'needs_fix', stage: 'fix', fixInProgress: true, fixRound: round, lastEvidence: v.evidence });
-      await addEvent({ projectId: run.projectId, runId, type: 'fix', agent: '测试', text: `验收未通过，交回工程师，进入第 ${round}/${MAX_FIX_ROUNDS} 轮修复` });
+      await updateActiveRun(run, { status: 'needs_fix', stage: 'fix', fixInProgress: true, fixRound: round, lastEvidence: result.evidence });
+      await addRunEvent(run, { type: 'fix', agent: '测试', text: '验收未通过，交回工程师，进入第 ' + round + '/' + MAX_FIX_ROUNDS + ' 轮修复' });
     }
   } catch (e) {
-    const run = await getRun(runId);
-    if (e instanceof CancelledError || signal.aborted) {
-      await finalizeStop(run, 'cancelled', '用户取消，未完成的流式输出已丢弃，不提交');
-    } else if (e instanceof LlmError) {
-      const msg = friendlyLlmError(e);
-      await patchRun(runId, { status: 'interrupted', error: msg });
-      await addEvent({ projectId: run.projectId, runId, type: 'error', text: `环境/模型问题，run 已暂停（不消耗修复预算）：${msg}` });
-      await addMessage({ projectId: run.projectId, role: 'system', kind: 'error', runId, content: `运行暂停：${msg}。可在运行面板点击「继续」从检查点恢复。` });
-    } else {
-      await patchRun(runId, { status: 'interrupted', error: (e as Error).message });
-      await addEvent({ projectId: run.projectId, runId, type: 'error', text: `运行异常：${(e as Error).message}` });
-    }
+    if (e instanceof CancelledError || signal.aborted) return;
+    await db.transaction('rw', [db.runs, db.events, db.messages, db.projects], async () => {
+      const run = await getRun(runId);
+      if (!EXECUTING.includes(run.status) && run.status !== 'delivering') return;
+      const msg = e instanceof LlmError ? friendlyLlmError(e) : (e as Error).message;
+      await patchRun(runId, { ...(run.status === 'delivering' ? {} : { status: 'interrupted' as const }), error: msg });
+      for (const m of await pendingSupplements(runId)) {
+        if (m.supplementStatus === 'applying') await db.messages.update(m.id, { supplementStatus: 'queued' });
+      }
+      await addEvent({ projectId: run.projectId, runId, type: 'error', text: '运行暂停：' + msg });
+      await addMessage({ projectId: run.projectId, role: 'system', kind: 'error', runId, content: '运行暂停：' + msg + (run.status === 'delivering' ? '。重新打开项目以恢复交付。' : '。可从检查点继续。') });
+    });
   } finally {
-    controllers.delete(runId);
-    useUI.getState().bumpGit();
+    if (controllers.get(runId) === ac) {
+      controllers.delete(runId);
+      useUI.getState().bumpGit();
+      if (!signal.aborted) await wakeManualSupplement(runId);
+    }
   }
 }
 
+function appendCriteria(existing: Criterion[], additions: Criterion[]) {
+  const used = new Set(['BUILD', 'RUNTIME', ...existing.map((c) => c.id)]);
+  return [...existing, ...additions.map((c) => {
+    let id = c.id;
+    if (!id || used.has(id)) {
+      let n = 1;
+      while (used.has('AC-' + n)) n++;
+      id = 'AC-' + n;
+    }
+    used.add(id);
+    return { ...c, id, regression: false };
+  })];
+}
+
+const supplementSchema = z.discriminatedUnion('decision', [
+  z.object({
+    decision: z.literal('apply'),
+    additions: z.array(CriterionSchema),
+    replacements: z.array(RuleReplacementSchema).default([]),
+  }),
+  z.object({ decision: z.literal('confirm_scope'), reason: z.string().min(1), impact: z.string().min(1) }),
+]).refine((r) => r.decision !== 'apply' || r.additions.length + r.replacements.length > 0, '补充需要对应的验收规则');
+const KEEP_PLAN = '继续原方案，补充退回草稿';
+const ADJUST_PLAN = '结束本次，补充退回草稿';
+const APPROVE_RULE = '确认修改验收规则';
+
+function reviseCriteria(old: Criterion[], replacements: z.infer<typeof RuleReplacementSchema>[]) {
+  const changes = new Map(replacements.map((r) => [r.criterion.id, r]));
+  if (changes.size !== replacements.length || [...changes.keys()].some((id) => !old.some((c) => c.id === id))) {
+    throw new Error('变更引用的旧验收规则无效，请从检查点重试');
+  }
+  const impact: string[] = [];
+  let changesDeliveredRule = false;
+  const criteria = old.map((c) => {
+    const change = changes.get(c.id);
+    if (!change) return c;
+    if (c.regression) changesDeliveredRule = true;
+    impact.push(c.id + '「' + c.title + '」→「' + change.criterion.title + '」 · ' + change.impact);
+    return { ...change.criterion, regression: c.regression };
+  });
+  return { criteria, impact: impact.join('\n'), changesDeliveredRule };
+}
+
+async function applySupplements(run: Run, signal: AbortSignal) {
+  for (;;) {
+    const message = await db.transaction('rw', [db.runs, db.messages], async () => {
+      await activeRun(run);
+      const [next] = await pendingSupplements(run.id);
+      if (!next) return;
+      await db.messages.update(next.id, { supplementStatus: 'applying' });
+      return next;
+    });
+    if (!message) return run;
+    const replay = run.replay ? JSON.stringify(
+      ['todo-v2', 'todo-v2-fault'].includes(run.replay) && TODO_DEFAULT_ACTIVE.matches(message.content)
+        ? { decision: 'apply', additions: [TODO_DEFAULT_ACTIVE.criterion] }
+        : { decision: 'confirm_scope', reason: '本次录制回放仅支持筛选版的「默认显示未完成」补充。', impact: '这条补充可保留为草稿，之后由你发送。' },
+    ) : undefined;
+    const { data } = await agentJson(
+      { projectId: run.projectId, runId: run.id, stage: 'supplement', agent: '产品', signal, replayText: replay, planRevision: run.planRevision },
+      supplementSchema,
+      [{ role: 'system', content: `你审核同一个任务内的用户补充。能力清单：${CAPABILITIES_JSON}
+只输出 JSON。普通补充输出 {"decision":"apply","additions":[新 Criterion],"replacements":[]}。沿用已有方案、架构和规则。
+只替换受这次补充影响的规则。将旧 ID、完整替代规则和行为变化写到 replacements=[{"criterion":Criterion,"impact":"行为如何变"}]。本次未交付的规则可以随补充修订，已交付的回归规则（regression=true）只有在用户明确要求改变其行为时才列出，由用户另行确认。
+涉及能力边界、成本、凭证、外部账号或需要用户决定的范围调整，输出 {"decision":"confirm_scope","reason":"...","impact":"..."}。
+验收 DSL 与旧规则一致。用稳定的 data-testid 和独立前置步骤，不借助其他用例状态。新增规则应直接验证用户补充。` },
+      { role: 'user', content: JSON.stringify({ plan: run.plan, architecture: run.arch, criteria: run.criteria, supplement: message.content }) }],
+      4500,
+    );
+    run = await db.transaction('rw', [db.runs, db.messages, db.projects, db.events], async () => {
+      const current = await activeRun(run);
+      const old = current.criteria!;
+      if (data.decision === 'confirm_scope') {
+        return requestSupplementConfirmation(current, [message.id], old, data.reason, data.impact, [KEEP_PLAN, ADJUST_PLAN]);
+      }
+      const revised = reviseCriteria(old, data.replacements);
+      const criteria = appendCriteria(revised.criteria, data.additions);
+      const criterionIds = [...data.replacements.map(({ criterion }) => criterion.id), ...criteria.slice(old.length).map((c) => c.id)];
+      if (revised.changesDeliveredRule) {
+        return requestSupplementConfirmation(current, [message.id], criteria, '补充会改变已交付版本的验收行为，需要你确认。', revised.impact, [APPROVE_RULE, KEEP_PLAN], criterionIds);
+      }
+      return applySupplementRevision(current, [message], criteria, criterionIds);
+    });
+    if (run.status === 'awaiting_confirmation') return run;
+  }
+}
+
+async function requestSupplementConfirmation(run: Run, messageIds: string[], criteria: Criterion[], reason: string, impact: string, options: string[], criterionIds?: string[]) {
+  const revision = run.planRevision;
+  const message = await addMessage({
+    projectId: run.projectId, role: 'agent', agent: 'product', kind: 'change_request', runId: run.id, revision,
+    supplementMessageId: messageIds[0],
+    content: '方案变更请求 · ' + reason + '\n影响 · ' + impact, options: options.map((label) => ({ label })),
+  });
+  return patchRun(run.id, {
+    status: 'awaiting_confirmation', changeRequest: { reason, impact, options },
+    supplementProposal: { criteria, messageIds, criterionIds }, changeRequestMessageId: message.id,
+  });
+}
+
+async function applySupplementRevision(run: Run, messages: ChatMessage[], criteria: Criterion[], criterionIds?: string[]) {
+  const revision = run.planRevision + 1;
+  for (const m of messages) await db.messages.update(m.id, { supplementStatus: 'applied', revision, supplementCriterionIds: criterionIds });
+  const requirements = messages.map((m) => m.content);
+  const note = '补充已纳入需求修订 ' + revision;
+  await addEvent({ projectId: run.projectId, runId: run.id, type: 'stage', text: note });
+  return patchRun(run.id, {
+    status: 'running', planRevision: revision, criteria,
+    plan: { ...run.plan, scope: [...run.plan.scope, ...requirements] },
+    goal: [run.goal, ...requirements.map((text) => '补充要求：' + text)].join('\n'),
+    stage: run.arch ? 'engineer' : 'architect',
+    generationRevision: run.generationRevision ?? (run.headSha ? run.planRevision : undefined),
+    lastVerifiedSha: undefined, lastVerifiedRevision: undefined, lastEvidence: undefined,
+    fixInProgress: false, fixRound: 0, changeRequest: null, changeRequestMessageId: undefined, supplementProposal: undefined,
+    checkpoints: [...run.checkpoints, { stage: 'acceptance', at: Date.now(), note }],
+  });
+}
+
 async function stageAcceptance(run: Run, signal: AbortSignal) {
-  run = await patchRun(run.id, { stage: 'acceptance' });
-  const prior = run.kind === 'incremental' ? (await deliveredContext(run.projectId))?.criteria || null : null;
-  const replay = run.replay ? REPLAYS[run.replay]?.acceptance : undefined;
+  run = await updateActiveRun(run, { stage: 'acceptance' });
+  const base = run.baseSha ? await new GitWorkspace(run.projectId).readTree(run.baseSha) : null;
+  const prior = base ? (await readJson<{ criteria: Criterion[] }>(base, '/.atoms/acceptance.json'))?.criteria : null;
+  if (base && !prior) throw new Error('基线快照缺少验收规则，无法执行回归验收');
+  const replay = replayFor(run)?.acceptance;
   const { data } = await agentJson(
-    { projectId: run.projectId, runId: run.id, stage: 'acceptance', agent: '产品', signal, replayText: replay },
+    { projectId: run.projectId, runId: run.id, stage: 'acceptance', agent: '产品', signal, replayText: replay, planRevision: run.planRevision },
     AcceptanceSchema,
-    [{ role: 'system', content: '你只输出 JSON。' }, { role: 'user', content: acceptancePrompt(run.plan, prior, run.goal) }],
+    [{ role: 'system', content: '你只输出 JSON。' }, { role: 'user', content: acceptancePrompt(run.plan, prior ?? null, run.goal) }],
     6000,
   );
-  const criteria = data.criteria.map((c) => ({ ...c, regression: prior ? prior.some((p) => p.id === c.id) || c.regression : false }));
-  await addMessage({ projectId: run.projectId, role: 'agent', agent: 'product', kind: 'text', runId: run.id, content: `已把方案细化为 ${criteria.length} 条验收标准（${criteria.filter((c) => c.method === 'auto_dom').length} 条自动断言${prior ? `，其中 ${criteria.filter((c) => c.regression).length} 条为回归标准` : ''}），交给架构师。` });
-  return checkpoint(run, 'acceptance', '验收标准已生成', { criteria });
+  const inherited = prior?.map((c) => ({ ...c, regression: true })) ?? [];
+  const revised = reviseCriteria(inherited, data.replacements);
+  const criteria = appendCriteria(revised.criteria, data.criteria.filter((c) => !inherited.some((old) => old.id === c.id)));
+  if (criteria.length === inherited.length && !revised.impact) throw new Error('模型没有生成本次需求对应的验收规则');
+  if (revised.impact) {
+    return db.transaction('rw', [db.runs, db.messages, db.projects], async () => {
+      await activeRun(run);
+      return requestSupplementConfirmation(run, [], criteria, '本次需求会改变已交付行为，需要你确认。', revised.impact, [APPROVE_RULE, '结束本次']);
+    });
+  }
+  return checkpoint(run, 'acceptance', '验收标准已生成', { criteria }, {
+    agent: 'product', kind: 'text', content: `本次验收共 ${criteria.length} 条，其中 ${inherited.length} 条直接继承自已交付版本。`,
+  });
 }
 
 async function stageArchitect(run: Run, signal: AbortSignal) {
-  run = await patchRun(run.id, { stage: 'architect' });
-  const base = run.baseSha ? await new GitWorkspace(run.projectId).readTree(run.baseSha) : null;
-  const replay = run.replay ? REPLAYS[run.replay]?.architect : undefined;
+  run = await updateActiveRun(run, { stage: 'architect' });
+  const parent = run.headSha ?? run.baseSha;
+  const base = parent ? await new GitWorkspace(run.projectId).readTree(parent) : null;
+  const replay = replayFor(run)?.architect;
   const { data } = await agentJson(
-    { projectId: run.projectId, runId: run.id, stage: 'architect', agent: '架构师', signal, replayText: replay },
+    { projectId: run.projectId, runId: run.id, stage: 'architect', agent: '架构师', signal, replayText: replay, planRevision: run.planRevision },
     ArchSchema,
     [{ role: 'system', content: '你只输出 JSON。' }, { role: 'user', content: architectPrompt(run.plan, run.criteria!, base, run.goal) }],
     5000,
@@ -533,21 +880,41 @@ async function stageArchitect(run: Run, signal: AbortSignal) {
       impact: data.changeRequest?.impact || '需调整首版范围',
       options: data.changeRequest?.options?.length ? data.changeRequest.options : ['调整方案'],
     };
-    await addMessage({ projectId: run.projectId, role: 'agent', agent: 'architect', kind: 'change_request', runId: run.id, content: `方案变更请求：${cr.reason}\n影响：${cr.impact}`, options: cr.options.map((o) => ({ label: o })) });
-    return checkpoint(run, 'architect', '架构师提出方案变更请求，等待用户确认', { status: 'awaiting_confirmation', changeRequest: cr });
+    return checkpoint(run, 'architect', '架构师提出方案变更请求，等待用户确认', { status: 'awaiting_confirmation', changeRequest: cr }, {
+      agent: 'architect', kind: 'change_request', content: `方案变更请求：${cr.reason}\n影响：${cr.impact}`, options: cr.options.map((o) => ({ label: o })),
+    });
   }
-  await addMessage({ projectId: run.projectId, role: 'agent', agent: 'architect', kind: 'text', runId: run.id, content: `架构确定：${data.files.length} 个文件，依赖 ${data.dependencies.join('、') || 'react'}；存储：${data.storage || '内存'}。` });
-  return checkpoint(run, 'architect', '架构设计完成', { arch: data });
+  return checkpoint(run, 'architect', '架构设计完成', { arch: data }, {
+    agent: 'architect', kind: 'text', content: `架构确定：${data.files.length} 个文件，依赖 ${data.dependencies.join('、') || 'react'}；存储：${data.storage || '内存'}。`,
+  });
 }
 
-export async function resolveChangeRequest(runId: string, option: string) {
-  const run = await getRun(runId);
-  await patchRun(runId, { status: 'cancelled', error: '方案变更', endedAt: Date.now() });
-  const ws = new GitWorkspace(run.projectId);
-  if ((await ws.listBranches()).includes(run.branch)) await ws.deleteBranch(run.branch);
-  const d = await db.drafts.get(run.projectId);
-  if (d) await db.drafts.put({ ...d, status: 'draft' });
-  await sendIdeation(run.projectId, `架构师反馈无法按原方案交付：${run.changeRequest?.reason}。我选择：${option}。请据此更新方案卡。`);
+export async function resolveChangeRequest(runId: string, option: string, expectedMessageId: string) {
+  const decision = await db.transaction('rw', [db.runs, db.messages, db.chatDrafts, db.events], async () => {
+    const run = await getRun(runId);
+    if (!canWriteProject(run.projectId) || run.status !== 'awaiting_confirmation'
+      || (run.changeRequestMessageId && run.changeRequestMessageId !== expectedMessageId)
+      || !run.changeRequest?.options.includes(option)) return;
+    const proposal = run.supplementProposal;
+    if (!proposal || (option !== APPROVE_RULE && option !== KEEP_PLAN)) return { run, resume: false };
+    const messages = (await pendingSupplements(runId)).filter((m) => proposal.messageIds.includes(m.id));
+    if (option === APPROVE_RULE) await applySupplementRevision(run, messages, proposal.criteria, proposal.criterionIds);
+    else {
+      await returnSupplements(run.projectId, messages);
+      await patchRun(runId, { status: 'running', changeRequest: null, changeRequestMessageId: undefined, supplementProposal: undefined });
+    }
+    return { run, resume: true };
+  });
+  if (!decision) return;
+  if (decision.resume) {
+    void driveRun(runId);
+    return;
+  }
+  if (!await cancelRun(runId) || decision.run.supplementProposal) return;
+  const { projectId, changeRequest } = decision.run;
+  const draft = await db.drafts.get(projectId);
+  if (draft) await db.drafts.put({ ...draft, status: 'draft' });
+  await sendIdeation(projectId, `架构师反馈无法按原方案交付：${changeRequest?.reason}。我选择：${option}。请据此更新方案卡。`);
 }
 
 function metaFiles(run: Run, arch: ArchSpec): FileMap {
@@ -563,15 +930,15 @@ async function stageCodeEdit(run: Run, signal: AbortSignal) {
   const base = await ws.readTree(run.baseSha!);
   const files = { ...base, ...run.codeEdits, ...metaFiles(run, run.arch!) };
   ensureActive(signal);
-  const sha = await ws.commitSnapshot(run.branch, run.baseSha, files, `feat(v${run.version}): 手动修改代码 [run:${run.id}]`);
-  return checkpoint(run, 'engineer', `手动修改已提交 ${short(sha)}`, { headSha: sha, candidateSha: sha, codeEdits: undefined, stage: 'verify' });
+  const sha = await commitCandidate(run, run.baseSha, files, `feat(v${run.version}): 手动修改代码 [run:${run.id}]`);
+  return checkpoint(run, 'engineer', `手动修改已提交 ${short(sha)}`, { headSha: sha, candidateSha: sha, generationRevision: run.planRevision, codeEdits: undefined, stage: 'verify' });
 }
 
 /** 解析 + 校验 + 一次协议重试；返回完整的下一版文件快照 */
 async function produceChangeSet(run: Run, base: FileMap, messages: ChatMsg[], stage: 'engineer' | 'fix', signal: AbortSignal,
   { replayText, allowedUpdates }: { replayText?: string; allowedUpdates?: FileMap } = {},
 ) {
-  const ctx: CallCtx = { projectId: run.projectId, runId: run.id, stage, agent: '工程师', signal, replayText };
+  const ctx: CallCtx = { projectId: run.projectId, runId: run.id, stage, agent: '工程师', signal, replayText, planRevision: run.planRevision };
   let text = await agentCall(ctx, messages, 16000);
   for (let attempt = 0; ; attempt++) {
     const parsed = parseChangeSet(text);
@@ -587,22 +954,25 @@ async function produceChangeSet(run: Run, base: FileMap, messages: ChatMsg[], st
     }
     if (parsed.openBlock) errors.push(`文件块未闭合：${parsed.openBlock}（输出可能被截断）`);
     if (!errors.length) return { parsed, next };
-    await addEvent({ projectId: run.projectId, runId: run.id, type: 'retry', agent: '工程师', text: `ChangeSet 校验失败（${errors.length} 项），整体不写入：${errors.slice(0, 3).join('；')}` });
+    await addRunEvent(run, { type: 'retry', agent: '工程师', text: `ChangeSet 校验失败（${errors.length} 项），整体不写入：${errors.slice(0, 3).join('；')}` });
     if (attempt >= 1 || replayText !== undefined) throw new ProtocolError(errors);
     text = await agentCall(ctx, [...messages, { role: 'assistant', content: text }, { role: 'user', content: protocolRetry(errors) }], 16000);
   }
 }
 
 async function stageEngineer(run: Run, signal: AbortSignal) {
-  run = await patchRun(run.id, { stage: 'engineer' });
+  run = await updateActiveRun(run, { stage: 'engineer' });
   const ws = new GitWorkspace(run.projectId);
-  const snapshot = run.baseSha ? await ws.readTree(run.baseSha) : {};
+  const parent = run.headSha ?? run.baseSha;
+  const snapshot = parent ? await ws.readTree(parent) : {};
   const selection = run.source === 'visual-edit' ? selectionContext(snapshot, run.selectionId ?? '') : null;
   const base: FileMap = selection ? snapshot : { ...snapshot, '/src/lib/atomsAi.ts': ATOMS_AI_FILE };
   const task = selection
     ? visualEditTask(run.goal, selection, run.criteria!)
-    : engineerTask(run.plan, run.criteria!, run.arch!, run.baseSha ? base : null, run.goal);
-  const replay = run.replay ? REPLAYS[run.replay]?.engineer : undefined;
+    : engineerTask(run.plan, run.criteria!, run.arch!, parent ? base : null, run.goal);
+  const replay = run.replay && usesDefaultActive(run)
+    ? TODO_DEFAULT_ACTIVE.engineer(run.replay, !!snapshot['/src/lib/filter.ts'])
+    : replayFor(run)?.engineer;
   let result;
   try {
     result = await produceChangeSet(run, base, [
@@ -613,17 +983,28 @@ async function stageEngineer(run: Run, signal: AbortSignal) {
     if (e instanceof ProtocolError) throw new LlmError('server', `工程师输出两次未通过协议校验：${e.errors.slice(0, 3).join('；')}`);
     throw e;
   }
+  await waitForGuidedReplay(run, signal);
   ensureActive(signal);
   const files = { ...result.next, ...metaFiles(run, run.arch!) };
   const msg = `feat(v${run.version}): ${result.parsed.summary || '生成应用'} [run:${run.id}]`;
-  const parent = run.baseSha && !selection ? run.branch : run.baseSha;
-  const sha = await ws.commitSnapshot(run.branch, parent, files, msg);
-  const counts = { create: 0, update: 0, delete: 0 } as Record<string, number>;
-  result.parsed.ops.forEach((o) => counts[o.op]++);
-  await addEvent({ projectId: run.projectId, runId: run.id, type: 'commit', agent: '工程师', text: `提交 ${short(sha)} 到 ${run.branch}：新增 ${counts.create}、修改 ${counts.update}、删除 ${counts.delete} 个文件` });
-  await addMessage({ projectId: run.projectId, role: 'agent', agent: 'engineer', kind: 'text', runId: run.id, content: `${result.parsed.summary || '代码已生成'}（${result.parsed.ops.length} 个文件变更，commit ${short(sha)}）` });
+  const sha = await commitCandidate(run, parent, files, msg);
+  const updated = await checkpoint(run, 'engineer', `代码已提交 ${short(sha)}`,
+    { headSha: sha, candidateSha: sha, generationRevision: run.planRevision, stage: 'verify' },
+    { agent: 'engineer', kind: 'text', content: `${result.parsed.summary || '代码已生成'}（${result.parsed.ops.length} 个文件变更，commit ${short(sha)}）` });
   useUI.getState().bumpGit();
-  return checkpoint(run, 'engineer', `代码已提交 ${short(sha)}`, { headSha: sha, candidateSha: sha, stage: 'verify' });
+  return updated;
+}
+
+function usesDefaultActive(run: Run) {
+  return (run.replay === 'todo-v2' || run.replay === 'todo-v2-fault')
+    && run.criteria?.some((c) => c.title === TODO_DEFAULT_ACTIVE.criterion.title);
+}
+
+function replayFor(run: Run) {
+  if (!run.replay) return;
+  const replay = REPLAYS[run.replay];
+  if (!replay) throw new Error('此运行的录制回放已不可用');
+  return replay;
 }
 
 function visualEditTask(goal: string, { site, sources }: ReturnType<typeof selectionContext>, criteria: Criterion[]) {
@@ -639,27 +1020,29 @@ function visualEditTask(goal: string, { site, sources }: ReturnType<typeof selec
 }
 
 async function stageFix(run: Run, signal: AbortSignal): Promise<boolean> {
-  run = await patchRun(run.id, { stage: 'fix', status: 'running' });
+  run = await updateActiveRun(run, { stage: 'fix', status: 'running' });
   const ws = new GitWorkspace(run.projectId);
   const base = await ws.readTree(run.headSha!);
-  const replayList = run.replay ? REPLAYS[run.replay]?.fixes : undefined;
-  const replay = replayList ? replayList[Math.min(run.fixRound - 1, replayList.length - 1)] : undefined;
+  const replayList = replayFor(run)?.fixes;
+  const fix = replayList ? replayList[Math.min(run.fixRound - 1, replayList.length - 1)] : undefined;
+  const replay = usesDefaultActive(run) ? TODO_DEFAULT_ACTIVE.fix(fix) : fix;
   try {
+    if (run.replay && replay === undefined) throw new ProtocolError(['录制回放没有本轮修复输出']);
     const result = await produceChangeSet(run, base, [
       { role: 'system', content: engineerPrompt() },
       { role: 'user', content: fixTask(run.fixRound, run.lastEvidence || '', base, run.criteria!) },
     ], 'fix', signal, { replayText: replay });
     ensureActive(signal);
     const msg = `fix(v${run.version}): ${result.parsed.summary || '修复验收问题'}（第 ${run.fixRound}/${MAX_FIX_ROUNDS} 轮）[run:${run.id}]`;
-    const sha = await ws.commitSnapshot(run.branch, run.branch, { ...result.next, ...metaFiles(run, run.arch!) }, msg);
-    await addEvent({ projectId: run.projectId, runId: run.id, type: 'commit', agent: '工程师', text: `修复提交 ${short(sha)}：${result.parsed.summary}` });
-    await addMessage({ projectId: run.projectId, role: 'agent', agent: 'engineer', kind: 'text', runId: run.id, content: `第 ${run.fixRound} 轮修复：${result.parsed.summary || '已修复'}（commit ${short(sha)}），重跑全部检查。` });
+    const sha = await commitCandidate(run, run.headSha!, { ...result.next, ...metaFiles(run, run.arch!) }, msg);
+    await checkpoint(run, 'fix', `第 ${run.fixRound} 轮修复已提交 ${short(sha)}`,
+      { headSha: sha, candidateSha: sha, generationRevision: run.planRevision, fixInProgress: false, stage: 'verify' },
+      { agent: 'engineer', kind: 'text', content: `第 ${run.fixRound} 轮修复：${result.parsed.summary || '已修复'}（commit ${short(sha)}），重跑全部检查。` });
     useUI.getState().bumpGit();
-    await checkpoint(run, 'fix', `第 ${run.fixRound} 轮修复已提交 ${short(sha)}`, { headSha: sha, fixInProgress: false, stage: 'verify' });
     return true;
   } catch (e) {
     if (e instanceof ProtocolError) {
-      await patchRun(run.id, { lastEvidence: `上一轮修复输出未通过协议校验：\n${e.errors.join('\n')}\n\n原始验收证据：\n${run.lastEvidence}` });
+      await updateActiveRun(run, { lastEvidence: `上一轮修复输出未通过协议校验：\n${e.errors.join('\n')}\n\n原始验收证据：\n${run.lastEvidence}` });
       return false;
     }
     throw e;
@@ -670,7 +1053,17 @@ async function stageFix(run: Run, signal: AbortSignal): Promise<boolean> {
 /* 验收                                                                */
 /* ------------------------------------------------------------------ */
 
-interface VerifyOutcome { result: 'pass' | 'fail' | 'manual'; evidence: string }
+interface VerifyOutcome { result: 'pass' | 'fail' | 'manual' | 'stale'; evidence: string }
+
+export function matchesVerification(run: Run, record: AcceptanceRecord) {
+  return record.commitSha === run.headSha && record.planRevision === run.planRevision
+    && (record.verificationEpoch ?? 0) === (run.verificationEpoch ?? 0);
+}
+
+function hasCurrentVerification(run: Run) {
+  return !!run.headSha && (run.candidateSha ?? run.headSha) === run.headSha
+    && run.lastVerifiedSha === run.headSha && run.lastVerifiedRevision === run.planRevision;
+}
 
 async function stageVerify(run: Run, signal: AbortSignal): Promise<VerifyOutcome> {
   const ws = new GitWorkspace(run.projectId);
@@ -679,19 +1072,22 @@ async function stageVerify(run: Run, signal: AbortSignal): Promise<VerifyOutcome
   const criteria = run.criteria || [];
   const recs: AcceptanceRecord[] = [];
   const rec = (r: Omit<AcceptanceRecord, 'id' | 'runId' | 'projectId' | 'commitSha' | 'round' | 'at'>) =>
-    recs.push({ ...r, id: uid('a_'), runId: run.id, projectId: run.projectId, commitSha: sha, round: run.fixRound, at: Date.now() });
+    recs.push({ ...r, id: uid('a_'), runId: run.id, projectId: run.projectId, commitSha: sha,
+      planRevision: run.planRevision, verificationEpoch: run.verificationEpoch, round: run.fixRound, at: Date.now() });
 
   let tag: PreviewTag | null = null;
   let build = null as Awaited<ReturnType<typeof bridge.wait>>;
   for (let attempt = 0; attempt < 3 && !build; attempt++) {
     ensureActive(signal);
-    if (attempt > 0) await addEvent({ projectId: run.projectId, runId: run.id, type: 'retry', text: `预览打包超时（bundler/CDN），第 ${attempt}/2 次重新加载，不消耗修复预算` });
+    if (attempt > 0) await addRunEvent(run, { type: 'retry', text: `预览打包超时（bundler/CDN），第 ${attempt}/2 次重新加载，不消耗修复预算` });
     tag = { runId: run.id, sha, sessionId: uid('s') };
+    await updateActiveRun(run, { status: 'awaiting_preview', stage: 'verify', previewSessionId: tag.sessionId });
+    ensureActive(signal);
     bridge.expect(tag);
-    await patchRun(run.id, { status: 'awaiting_preview', stage: 'verify', previewSessionId: tag.sessionId });
     useUI.getState().showPreview({ tag, files, label: `${run.branch} @ ${short(sha)}`, source: 'run' });
     useUI.getState().setRightTab('preview');
-    await addEvent({ projectId: run.projectId, runId: run.id, type: 'verify', agent: '测试', text: `加载预览会话 ${tag.sessionId}（commit ${short(sha)}），等待构建事件` });
+    await addRunEvent(run, { type: 'verify', agent: '测试', text: `加载预览会话 ${tag.sessionId}（commit ${short(sha)}），等待构建事件` });
+    ensureActive(signal);
     build = await bridge.wait((e) => e.kind === 'build_ok' || e.kind === 'build_error', 150000);
   }
   ensureActive(signal);
@@ -718,7 +1114,8 @@ async function stageVerify(run: Run, signal: AbortSignal): Promise<VerifyOutcome
     });
     if (!runtimeOk) skip('页面不可运行，未执行');
     else if (autoCriteria.length) {
-      await addEvent({ projectId: run.projectId, runId: run.id, type: 'verify', agent: '测试', text: `执行 ${autoCriteria.length} 条 DOM 断言` });
+      await addRunEvent(run, { type: 'verify', agent: '测试', text: `执行 ${autoCriteria.length} 条 DOM 断言` });
+      ensureActive(signal);
       const results = await bridge.runTests(tag, autoCriteria.map((c) => ({ criterionId: c.id, steps: c.steps as any })), 120000);
       ensureActive(signal);
       for (const c of autoCriteria) {
@@ -728,18 +1125,25 @@ async function stageVerify(run: Run, signal: AbortSignal): Promise<VerifyOutcome
       }
     }
   }
-  const prevManual = await db.records.where('runId').equals(run.id).filter((r) => r.method === 'manual' && r.commitSha === sha).toArray();
+  const prevManual = latestRecords(await db.records.where('runId').equals(run.id)
+    .filter((r) => r.method === 'manual' && matchesVerification(run, r)).toArray());
   for (const c of manualCriteria) {
     const p = prevManual.find((m) => m.criterionId === c.id && m.verdict !== 'unverified');
     rec({ criterionId: c.id, title: c.title, method: 'manual', required: c.required, regression: c.regression, action: c.manualHow || '人工检查', observed: p ? p.observed : '等待人工确认', verdict: p ? p.verdict : 'unverified' });
   }
-  await db.records.bulkAdd(recs);
-  await patchRun(run.id, { lastVerifiedSha: sha });
+  const recorded = await db.transaction('rw', [db.runs, db.records, db.messages], async () => {
+    const current = await activeRun(run);
+    if (current.headSha !== sha || current.verificationEpoch !== run.verificationEpoch || (await pendingSupplements(run.id)).length) return false;
+    await db.records.bulkAdd(recs);
+    await patchRun(run.id, { lastVerifiedSha: sha, lastVerifiedRevision: run.planRevision });
+    return true;
+  });
+  if (!recorded) return { result: 'stale', evidence: '' };
 
   const failed = recs.filter((r) => r.verdict === 'fail');
   const autoPass = failed.length === 0 && recs.filter((r) => r.method !== 'manual').every((r) => r.verdict === 'pass');
   const passCount = recs.filter((r) => r.verdict === 'pass').length;
-  await addEvent({ projectId: run.projectId, runId: run.id, type: 'verify', agent: '测试', text: `验收 ${short(sha)}：通过 ${passCount}，失败 ${failed.length}，未验证 ${recs.length - passCount - failed.length}` });
+  await addRunEvent(run, { type: 'verify', agent: '测试', text: `验收 ${short(sha)}：通过 ${passCount}，失败 ${failed.length}，未验证 ${recs.length - passCount - failed.length}` });
   if (!autoPass) {
     const evidence = failed.map((r) => `[${r.criterionId}] ${r.title}（${r.method}）\n动作：${r.action}\n观察：${r.observed}`).join('\n\n');
     return { result: 'fail', evidence };
@@ -748,41 +1152,81 @@ async function stageVerify(run: Run, signal: AbortSignal): Promise<VerifyOutcome
   return { result: blockingManual.length ? 'manual' : 'pass', evidence: '' };
 }
 
-export async function confirmManual(runId: string, criterionId: string, pass: boolean, note: string) {
-  return withWorkspaceWrite(() => recordManualConfirmation(runId, criterionId, pass, note));
-}
-
-async function recordManualConfirmation(runId: string, criterionId: string, pass: boolean, note: string) {
-  const run = await getRun(runId);
-  const sha = run.lastVerifiedSha || run.headSha!;
-  const c = run.criteria?.find((x) => x.id === criterionId);
-  if (!c) return;
-  await db.records.add({ id: uid('a_'), runId, projectId: run.projectId, commitSha: sha, round: run.fixRound, criterionId, title: c.title, method: 'manual', required: c.required, regression: c.regression, action: c.manualHow || '人工检查', observed: note || (pass ? '用户确认通过' : '用户判定不通过'), verdict: pass ? 'pass' : 'fail', at: Date.now() });
-  await addEvent({ projectId: run.projectId, runId, type: 'verify', text: `人工验收 ${criterionId}：${pass ? '通过' : '不通过'}` });
-  if (run.status !== 'awaiting_confirmation' || run.stage !== 'verify') return;
-  if (!pass) {
-    if (run.source === 'code-edit') return failRun(run, '手动修改未通过人工验收，可继续编辑后重新提交');
-    if (run.source === 'visual-edit') return failRun(run, '圈选修改未通过人工验收，可重新圈选后再试');
-    if (run.fixRound >= MAX_FIX_ROUNDS) return failRun(run, '人工验收不通过，且修复预算已用尽');
-    await patchRun(runId, { fixInProgress: true, fixRound: run.fixRound + 1, status: 'needs_fix', stage: 'fix', lastEvidence: `[${criterionId}] ${c.title}（人工验收不通过）\n用户说明：${note || '无'}` });
-    void driveRun(runId);
-    return;
-  }
-  const records = await db.records.where('runId').equals(runId).filter((r) => r.commitSha === sha && r.method === 'manual').toArray();
-  const allOk = (run.criteria || []).filter((x) => x.method === 'manual' && x.required).every((x) => records.some((r) => r.criterionId === x.id && r.verdict === 'pass'));
-  if (allOk) await deliver(await getRun(runId));
+export async function confirmManual(runId: string, recordId: string, pass: boolean, note: string) {
+  return withWorkspaceWrite(async () => {
+    const confirmed = await db.transaction('rw', [db.runs, db.messages, db.records, db.events], async () => {
+      const run = await getRun(runId);
+      if (!canWriteProject(run.projectId) || run.status !== 'awaiting_confirmation' || run.stage !== 'verify'
+        || run.changeRequest || !hasCurrentVerification(run) || (await pendingSupplements(runId)).length) return;
+      const clicked = await db.records.get(recordId);
+      if (!clicked || clicked.runId !== runId || clicked.method !== 'manual' || !matchesVerification(run, clicked)) return;
+      const records = await currentRecords(run);
+      if (records.find((r) => r.criterionId === clicked.criterionId)?.id !== recordId || clicked.verdict !== 'unverified') return;
+      await db.records.add({
+        ...clicked, id: uid('a_'), observed: note || (pass ? '用户确认通过' : '用户判定不通过'),
+        verdict: pass ? 'pass' : 'fail', at: Math.max(Date.now(), clicked.at + 1),
+      });
+      await addEvent({ projectId: run.projectId, runId, type: 'verify', text: '人工验收 ' + clicked.criterionId + ' · ' + (pass ? '通过' : '不通过') });
+      if (pass || run.source || run.fixRound >= MAX_FIX_ROUNDS) return { run, fix: false };
+      const fixed = await patchRun(runId, {
+        fixInProgress: true, fixRound: run.fixRound + 1, status: 'needs_fix', stage: 'fix',
+        lastEvidence: '[' + clicked.criterionId + '] ' + clicked.title + '（人工验收不通过）\n用户说明：' + (note || '无'),
+      });
+      return { run: fixed, fix: true };
+    });
+    if (!confirmed) return;
+    if (pass) await deliver(confirmed.run);
+    else if (confirmed.fix) void driveRun(runId);
+    else await failRun(confirmed.run, '人工验收未通过，候选版本未交付');
+  });
 }
 
 /* ------------------------------------------------------------------ */
 /* 交付 / 失败                                                         */
 /* ------------------------------------------------------------------ */
 
-async function deliver(run: Run) {
+async function currentRecords(run: Run) {
+  return latestRecords(await db.records.where('runId').equals(run.id).filter((r) => matchesVerification(run, r)).toArray());
+}
+
+async function deliver(expected: Run) {
+  const ws = new GitWorkspace(expected.projectId);
+  const base = await ws.hasCommits() ? await ws.resolve('main') : null;
+  if (base !== expected.baseSha) return failRun(expected, '当前已交付版本已变更，请基于当前版本重新运行');
+  const run = await db.transaction('rw', [db.runs, db.messages, db.records], async () => {
+    const current = await getRun(expected.id);
+    if ((!EXECUTING.includes(current.status) && current.status !== 'awaiting_confirmation')
+      || current.headSha !== expected.headSha || current.planRevision !== expected.planRevision
+      || !hasCurrentVerification(current) || (await pendingSupplements(current.id)).length) return;
+    const records = new Map((await currentRecords(current)).map((r) => [r.criterionId, r]));
+    const passed = records.get('BUILD')?.verdict === 'pass' && records.get('RUNTIME')?.verdict === 'pass'
+      && current.criteria?.every((c) => {
+        const record = records.get(c.id);
+        return record?.method === c.method && (record.verdict === 'pass'
+          || (c.method === 'manual' && !c.required && record.verdict === 'unverified'));
+      });
+    if (!passed) return;
+    return patchRun(current.id, { status: 'delivering', stage: 'deliver', error: undefined });
+  });
+  if (!run) return false;
+  try {
+    await finishDelivery(run);
+  } catch (error) {
+    const message = '交付暂停：' + (error as Error).message + '。重新打开项目以恢复交付。';
+    await db.transaction('rw', [db.runs, db.events], async () => {
+      if ((await getRun(run.id)).status !== 'delivering') return;
+      await patchRun(run.id, { error: message });
+      await addEvent({ projectId: run.projectId, runId: run.id, type: 'error', text: message });
+    });
+  }
+  return true;
+}
+
+async function finishDelivery(run: Run) {
   const ws = new GitWorkspace(run.projectId);
   const sha = run.headSha!;
   const files = await ws.readTree(sha);
-  const records = await db.records.where('runId').equals(run.id).toArray();
-  const latest = latestRecords(records.filter((r) => r.commitSha === sha));
+  const latest = await currentRecords(run);
   const calls = await db.calls.where('runId').equals(run.id).toArray();
   const report = {
     runId: run.id, version: `v${run.version}`, commitSha: sha, planRevision: run.planRevision, fixRounds: run.fixRound,
@@ -791,14 +1235,38 @@ async function deliver(run: Run) {
     unverifiedOptional: latest.filter((r) => r.verdict === 'unverified' && !r.required).map((r) => r.criterionId),
     calls: calls.map((c) => ({ stage: c.stage, agent: c.agent, provider: c.servedBy ?? null, model: c.model, upstreamModel: c.upstreamModel ?? null, requestId: c.requestId, usage: c.usage, ttftMs: c.ttftMs, durationMs: c.durationMs, ok: c.ok })),
   };
-  const deliveredFiles = { ...files, [`/.atoms/reports/${run.id}.json`]: JSON.stringify(report, null, 2) };
-  const reportSha = await ws.commitSnapshot(run.branch, run.branch, deliveredFiles, `chore(v${run.version}): 验收报告 [run:${run.id}]`);
-  await ws.fastForwardMain(reportSha);
-  await ws.tag(`v${run.version}`, reportSha);
-  await ws.deleteBranch(run.branch);
-  await db.projects.update(run.projectId, { currentVersion: run.version, updatedAt: Date.now(), mainNote: undefined });
+  const reportPath = `/.atoms/reports/${run.id}.json`;
+  let reportSha = run.reportSha;
+  if (!reportSha) {
+    const head = await ws.resolve(run.branch);
+    if (head === sha) {
+      const deliveredFiles = { ...files, [reportPath]: JSON.stringify(report, null, 2) };
+      reportSha = await ws.commitSnapshot(run.branch, sha, deliveredFiles, `chore(v${run.version}): 验收报告 [run:${run.id}]`);
+    } else {
+      const [commit] = await ws.log(head, 1);
+      const saved = await readJson<typeof report>(await ws.readTree(head), reportPath);
+      if (commit?.commit.parent[0] !== sha || saved?.runId !== run.id
+        || saved.commitSha !== sha || saved.planRevision !== run.planRevision) throw new Error('交付中断，报告提交与已验收候选不匹配');
+      reportSha = head;
+    }
+    await ws.flush();
+    await patchRun(run.id, { reportSha });
+  }
+  const tag = `v${run.version}`;
+  const tagged = (await ws.listTags()).includes(tag);
+  if (tagged && await ws.resolve(tag) !== reportSha) throw new Error(`交付标签 ${tag} 已指向其他提交`);
+  const main = await ws.hasCommits() ? await ws.resolve('main') : null;
+  if (main !== reportSha) {
+    if (main !== run.baseSha) throw new Error('交付基线已变更');
+    await ws.fastForwardMain(reportSha);
+    await ws.flush();
+  }
+  if (!tagged) {
+    await ws.tag(tag, reportSha);
+    await ws.flush();
+  }
+  const deliveredSha = reportSha;
   const wallMs = Date.now() - run.startedAt;
-  await patchRun(run.id, { status: 'delivered', stage: 'deliver', deliveredSha: reportSha, reportSha, endedAt: Date.now(), wallMs });
   const replayOnly = calls.length > 0 && calls.every((call) => call.provider === 'replay');
   const tokens = calls.reduce((s, c) => s + (c.usage?.total_tokens || 0), 0);
   const unknown = calls.some((c) => c.ok && c.provider !== 'replay' && !c.usage);
@@ -806,24 +1274,38 @@ async function deliver(run: Run) {
   const usageLabel = run.source === 'code-edit' ? '0 tokens（手动修改）' : replayOnly ? '0 tokens（录制回放）'
     : tokens ? `${tokens.toLocaleString()} tokens${unknown ? '（部分调用未返回 usage）' : ''}` : '未知';
   const modelLabel = run.source === 'code-edit' ? '未调用' : replayOnly ? '录制回放' : models.join('、') || '未知';
-  await addEvent({ projectId: run.projectId, runId: run.id, type: 'deliver', text: `main 快进到 ${short(reportSha)}，打 tag v${run.version}` });
-  await addMessage({
-    projectId: run.projectId, role: 'agent', agent: 'orchestrator', kind: 'summary', runId: run.id,
-    content: `v${run.version} 已交付 · commit ${short(reportSha)}\n验收：${latest.filter((r) => r.verdict === 'pass').length}/${latest.length} 通过${report.unverifiedOptional.length ? `（可选人工项未验证：${report.unverifiedOptional.join('、')}）` : ''}；修复 ${run.fixRound} 轮\n用量：${usageLabel}；耗时 ${(wallMs / 1000).toFixed(1)}s\n模型：${modelLabel}`,
+  await db.transaction('rw', [db.runs, db.projects, db.events, db.messages], async () => {
+    if ((await getRun(run.id)).status !== 'delivering') return;
+    await db.projects.update(run.projectId, { currentVersion: run.version, updatedAt: Date.now(), mainNote: undefined });
+    await patchRun(run.id, { status: 'delivered', deliveredSha, endedAt: Date.now(), wallMs, error: undefined });
+    await addEvent({ projectId: run.projectId, runId: run.id, type: 'deliver', text: `main 快进到 ${short(deliveredSha)}，打 tag ${tag}` });
+    await addMessage({
+      projectId: run.projectId, role: 'agent', agent: 'orchestrator', kind: 'summary', runId: run.id,
+      content: `${tag} 已交付 · commit ${short(deliveredSha)}\n验收：${latest.filter((r) => r.verdict === 'pass').length}/${latest.length} 通过${report.unverifiedOptional.length ? `（可选人工项未验证：${report.unverifiedOptional.join('、')}）` : ''}；修复 ${run.fixRound} 轮\n用量：${usageLabel}；耗时 ${(wallMs / 1000).toFixed(1)}s\n模型：${modelLabel}`,
+    });
   });
-  bridge.expect(null);
-  await showMainPreview(run.projectId, reportSha, deliveredFiles, [`v${run.version}`]);
+  await ws.deleteBranch(run.branch);
+  await ws.flush();
+  await showMainPreview(run.projectId, deliveredSha, await ws.readTree(deliveredSha), [tag]);
   useUI.getState().bumpGit();
 }
 
 async function failRun(run: Run, reason: string) {
   const ws = new GitWorkspace(run.projectId);
   const failedBranch = `failed/v${run.version}/${run.id}`;
+  const accepted = await db.transaction('rw', [db.runs, db.messages], async () => {
+    const current = await getRun(run.id);
+    if ((!EXECUTING.includes(current.status) && current.status !== 'awaiting_confirmation')
+      || current.planRevision !== run.planRevision || (await pendingSupplements(run.id)).length) return false;
+    await patchRun(run.id, { status: 'failed', error: reason, failedBranch: run.headSha ? failedBranch : undefined, endedAt: Date.now(), wallMs: Date.now() - run.startedAt });
+    return true;
+  });
+  if (!accepted) return false;
   if (run.headSha) {
     await ws.setBranch(failedBranch, run.headSha);
   }
   await ws.deleteBranch(run.branch);
-  await patchRun(run.id, { status: 'failed', error: reason, failedBranch: run.headSha ? failedBranch : undefined, endedAt: Date.now(), wallMs: Date.now() - run.startedAt });
+  await ws.flush();
   const project = await db.projects.get(run.projectId);
   const artifact = run.headSha ? `候选转为 ${failedBranch}，可在 Git 面板预览。` : '';
   await addEvent({ projectId: run.projectId, runId: run.id, type: 'error', text: `交付失败：${reason}；${artifact}main 保持不变` });
@@ -833,6 +1315,7 @@ async function failRun(run: Run, reason: string) {
   });
   await restorePreviewToMain(run.projectId);
   useUI.getState().bumpGit();
+  return true;
 }
 
 export function latestRecords(records: AcceptanceRecord[]) {
@@ -846,21 +1329,34 @@ export function latestRecords(records: AcceptanceRecord[]) {
 /* ------------------------------------------------------------------ */
 
 export async function reconcileProject(projectId: string) {
+  return withWorkspaceWrite(() => reconcileProjectState(projectId));
+}
+
+async function reconcileProjectState(projectId: string) {
   const ws = new GitWorkspace(projectId);
   await ws.init();
-  const branches = await ws.listBranches();
-  const tags = await ws.listTags();
   const notes: string[] = [];
   const runs = await db.runs.where('projectId').equals(projectId).toArray();
   for (const run of runs) {
-    if (controllers.has(run.id)) continue;
+    if (controllers.has(run.id) || stopping.has(run.id)) continue;
+    if (run.status === 'stopping') {
+      await finalizeStop(run, '用户取消');
+      continue;
+    }
+    if (run.status === 'delivering') {
+      await finishDelivery(run);
+      notes.push(`run ${run.id}：已恢复 v${run.version} 的交付`);
+      continue;
+    }
+    const tags = await ws.listTags();
+    const branches = await ws.listBranches();
     const tagName = `v${run.version}`;
-    if (['running', 'awaiting_preview', 'needs_fix'].includes(run.status)) {
+    if (EXECUTING.includes(run.status) || (run.status === 'awaiting_confirmation' && run.stage === 'verify' && !run.changeRequest)) {
       if (tags.includes(tagName)) {
         const oid = await ws.resolve(tagName);
         const log = await ws.log(oid, 1);
         if (log[0]?.commit.message.includes(`[run:${run.id}]`)) {
-          await patchRun(run.id, { status: 'delivered', deliveredSha: oid, endedAt: Date.now() });
+          await patchRun(run.id, { status: 'delivered', stage: 'deliver', deliveredSha: oid, endedAt: Date.now() });
           notes.push(`run ${run.id}：tag ${tagName} 已存在但状态未写入，已标记为已交付`);
           continue;
         }
@@ -869,7 +1365,10 @@ export async function reconcileProject(projectId: string) {
         const head = await ws.resolve(run.branch);
         const log = await ws.log(head, 1);
         if (head !== run.headSha && log[0]?.commit.message.includes(`[run:${run.id}]`) && !log[0].commit.message.startsWith('chore')) {
-          await patchRun(run.id, { headSha: head, fixInProgress: false, stage: 'verify' });
+          const plan = await readJson<{ revision: number }>(await ws.readTree(head), '/.atoms/plan.json');
+          if (plan?.revision === run.planRevision) {
+            await patchRun(run.id, { headSha: head, candidateSha: head, generationRevision: plan.revision, fixInProgress: false, stage: 'verify' });
+          }
           notes.push(`run ${run.id}：Git 提交 ${short(head)} 成功但运行状态未写入，已按提交对齐，可从验收继续`);
         }
       } else if (run.headSha) {
@@ -877,13 +1376,19 @@ export async function reconcileProject(projectId: string) {
         notes.push(`run ${run.id}：候选分支缺失，标记为孤立`);
         continue;
       }
-      await patchRun(run.id, { status: 'interrupted', error: '页面刷新或关闭导致运行中断，可从检查点继续' });
+      await db.transaction('rw', [db.runs, db.messages], async () => {
+        for (const m of await pendingSupplements(run.id)) {
+          if (m.supplementStatus === 'applying') await db.messages.update(m.id, { supplementStatus: 'queued' });
+        }
+        await patchRun(run.id, { status: 'interrupted', error: '页面刷新或关闭导致运行中断，可从检查点继续' });
+      });
       notes.push(`run ${run.id}：运行被中断（阶段 ${run.stage}），可继续或查看失败产物`);
     }
     if (run.status === 'delivered' && !tags.includes(tagName)) notes.push(`run ${run.id}：记录为已交付但缺少 tag ${tagName}`);
   }
   const project = await db.projects.get(projectId);
   if (project && (await ws.hasCommits())) {
+    const tags = await ws.listTags();
     const mainSha = await ws.resolve('main');
     const mainLog = await ws.log('main', 200);
     const onMain = new Set(mainLog.map((c) => c.oid));
@@ -905,14 +1410,18 @@ export async function reconcileProject(projectId: string) {
 /* Git 面板操作                                                        */
 /* ------------------------------------------------------------------ */
 
-export async function previewCommit(projectId: string, sha: string, label: string) {
+export async function previewCommit(projectId: string, sha: string, label: string, currentTag?: string) {
   if (isWorkspaceBusy()) return;
   const ws = new GitWorkspace(projectId);
   const files = await ws.readTree(sha);
+  const isMain = currentTag && await ws.resolve('main') === sha;
   if (isWorkspaceBusy() || useUI.getState().projectId !== projectId) return;
-  bridge.expect(null);
-  useUI.getState().showPreview({ tag: { runId: 'view', sha, sessionId: uid('s') }, files, label, source: 'view' });
-  useUI.getState().setRightTab('preview');
+  if (isMain) await showMainPreview(projectId, sha, files, [currentTag], true);
+  else {
+    bridge.expect(null);
+    useUI.getState().showPreview({ tag: { runId: 'view', sha, sessionId: uid('s') }, files, label, source: 'view' });
+  }
+  if (useUI.getState().projectId === projectId && !isWorkspaceBusy()) useUI.getState().setRightTab('preview');
 }
 
 export async function branchFrom(projectId: string, sha: string, name: string) {

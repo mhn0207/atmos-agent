@@ -133,7 +133,7 @@ export default function FilterBar({ value, onChange }: { value: Filter; onChange
   return (
     <div className="filters">
       {OPTIONS.map((o) => (
-        <button key={o.key} data-testid={'filter-' + o.key} className={value === o.key ? 'on' : ''} onClick={() => onChange(o.key)}>
+        <button key={o.key} data-testid={'filter-' + o.key} aria-pressed={value === o.key} className={value === o.key ? 'on' : ''} onClick={() => onChange(o.key)}>
           {o.label}
         </button>
       ))}
@@ -282,6 +282,24 @@ export const REPLAYS: Record<string, ReplayScript> = {
       file('update', '/src/lib/filter.ts', filterLib("  return f === 'done' ? todos.filter((t) => t.done) : todos;")) + '<summary>调整未完成筛选逻辑</summary>',
     ],
   },
+};
+
+export const TODO_DEFAULT_ACTIVE = {
+  text: '默认显示未完成',
+  criterion: {
+    id: 'AC-6', title: '打开待办清单时默认显示未完成', method: 'auto_dom', required: true, regression: false,
+    testids: ['todo-input', 'add-btn', 'todo-toggle', 'todo-item'],
+    steps: [...step.add('完成后隐藏'), ...step.add('继续显示'), { action: 'click', target: 'testid:todo-toggle' },
+      { action: 'expectCount', target: 'testid:todo-item', count: 1 },
+      { action: 'expectText', target: 'testid:todo-item', text: '继续显示' }],
+  } as Criterion,
+  matches: (text: string) => /^默认(?:显示|选中)[「“"]?未完成[」”"]?[。！!]?$/.test(text.trim()),
+  engineer(replay: string, hasFilter: boolean) {
+    const op = (script: string) => script.replace("useState<Filter>('all')", "useState<Filter>('active')");
+    return hasFilter ? file('update', '/src/App.tsx', op(appV2(replay === 'todo-v2-fault'))) + '<summary>默认显示未完成待办</summary>'
+      : op(REPLAYS[replay].engineer);
+  },
+  fix: (script: string | undefined) => script?.replace("useState<Filter>('all')", "useState<Filter>('active')"),
 };
 
 export interface ExampleDef {

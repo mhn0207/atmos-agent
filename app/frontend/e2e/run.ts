@@ -1,7 +1,7 @@
 /**
  * 无头自测台：真实的编排器 / Git(LightningFS) / Dexie / ChangeSet / runner / bridge 代码 +
  * 在 esbuild + jsdom 预览替身中执行；s1/s13 使用真实模型代理，v3 使用流式模型替身。
- * 用法：node --import fake-indexeddb/auto e2e/.out/run.mjs <p2|s2|s1|s13|dsl|v2|v3|all>
+ * 用法：node --import fake-indexeddb/auto e2e/.out/run.mjs <p2|s2|s1|s13|dsl|v2|v3|steering|all>
  */
 import 'fake-indexeddb/auto';
 import fs from 'node:fs';
@@ -38,10 +38,12 @@ const { toSandpack } = await import('../src/lib/preview');
 const { db, saveLlmSettings, DEFAULT_SETTINGS } = await import('../src/lib/db');
 const { GitWorkspace, appFiles, diffMaps } = await import('../src/lib/gitws');
 const orch = await import('../src/lib/orchestrator');
-const { REPLAYS } = await import('../src/lib/examples');
+const { REPLAYS, TODO_CRITERIA_V1, TODO_CRITERIA_V2, TODO_DEFAULT_ACTIVE } = await import('../src/lib/examples');
+const { chatDraftText, editChatDraft, withdrawSupplement } = await import('../src/lib/run-state');
 const { parseChangeSet, validateChangeSet } = await import('../src/lib/changeset');
 const { ATOMS_AI_FILE } = await import('../src/lib/capabilities');
 const { exportAppZip } = await import('../src/lib/export-app');
+const { callWithRetry } = await import('../src/lib/llm');
 
 /* ------------------------- 预览替身 ------------------------- */
 interface Mounted { buildError?: string; runtime: Promise<any>; win?: any; appChat: any[] }
@@ -556,12 +558,295 @@ async function v3() {
   results.v3 = out;
 }
 
+function deferred() {
+  let release = () => {};
+  const promise = new Promise<void>((resolve) => { release = resolve; });
+  return { promise, release };
+}
+
+async function waitIdle() {
+  for (let i = 0; i < 300; i++) {
+    if (!orch.isWorkspaceBusy()) return;
+    await sleep(100);
+  }
+  throw new Error('编排器未释放写入状态');
+}
+
+async function steering() {
+  say('== 执行中补充、验收临界顺序、交付对账 ==');
+  const out: ReturnType<typeof check>[] = [];
+  const previousFetch = g.fetch;
+  const abort = new AbortController();
+  let attempts = 0;
+  def('fetch', async (url: string, options: RequestInit) => {
+    attempts++;
+    if (url !== '/api/v1/llm/chat' || options.signal !== abort.signal) throw new Error('请求没有携带原始中止信号');
+    return new Promise<Response>((_, reject) => options.signal!.addEventListener('abort',
+      () => reject(new DOMException('已中止', 'AbortError')), { once: true }));
+  });
+  const aborted = callWithRetry(DEFAULT_SETTINGS, [{ role: 'user', content: '替身调用' }], 16, { signal: abort.signal })
+    .catch((error) => error.code);
+  abort.abort();
+  out.push(check('内置代理收到取消信号并停止重试', await aborted === 'aborted' && attempts === 1, `调用次数 ${attempts}`));
+  let unexpectedModelCalls = 0;
+  def('fetch', (url: string, options: RequestInit) => {
+    if (/\/api\/v1\/llm\/|\/chat\/completions/.test(url)) {
+      unexpectedModelCalls++;
+      throw new Error('此回放测试禁止调用模型');
+    }
+    return previousFetch(url, options);
+  });
+  const pid = await orch.createExampleProject('todo');
+  useUI.getState().setProject(pid);
+  await orch.confirmDraft(pid);
+  const v1 = await waitRun(pid, terminal, 60_000, 1);
+  if (v1.status !== 'delivered') throw new Error('v1 未交付');
+  await waitIdle();
+  const ws = new GitWorkspace(pid);
+
+  const verifyReached = deferred();
+  const releaseVerify = deferred();
+  const runTests = bridge.runTests.bind(bridge);
+  let seen = false;
+  bridge.runTests = async (...args) => {
+    const result = await runTests(...args);
+    if (!seen) {
+      seen = true;
+      verifyReached.release();
+      await releaseVerify.promise;
+    }
+    return result;
+  };
+  const baselineReplay = REPLAYS['todo-v2'].acceptance;
+  const provisionalDefault = {
+    ...TODO_DEFAULT_ACTIVE.criterion, title: '打开待办清单时默认显示全部',
+    steps: [...TODO_DEFAULT_ACTIVE.criterion.steps.slice(0, -2), { action: 'expectCount', target: 'testid:todo-item', count: 2 }],
+  };
+  REPLAYS['todo-v2'].acceptance = JSON.stringify({ criteria: [...TODO_CRITERIA_V2.slice(-1), provisionalDefault] });
+  const networkGuard = g.fetch;
+  try {
+    await orch.startExampleFollowUp(pid, 'todo-v2');
+    const id = (await orch.confirmDraft(pid))!;
+    await Promise.race([verifyReached.promise, sleep(35_000).then(() => { throw new Error('未到达验收临界点'); })]);
+    const old = (await db.runs.get(id))!;
+    const candidate = await ws.readTree(old.headSha!);
+    const baseUrl = 'https://steering-model.invalid/v1';
+    await saveLlmSettings({ ...DEFAULT_SETTINGS, provider: 'custom', custom: { baseUrl, model: 'steering-mock', apiKey: 'stub' } });
+    def('fetch', async (url: string, options: RequestInit) => {
+      if (url !== baseUrl + '/chat/completions') return networkGuard(url, options);
+      const messages = JSON.parse(String(options.body)).messages;
+      const task = messages.at(-1).content;
+      let content: string;
+      if (messages[0].content.includes('你审核同一个任务')) {
+        content = JSON.stringify(task.includes('跨设备云同步')
+          ? { decision: 'confirm_scope', reason: '云同步超出示例范围', impact: '需要后端存储' }
+          : { decision: 'apply', additions: [], replacements: [{ criterion: TODO_DEFAULT_ACTIVE.criterion, impact: '默认筛选从全部改成未完成' }] });
+      } else if (messages[0].content.includes('工程师 Agent')) {
+        const updated = candidate['/src/App.tsx'].replace("useState<Filter>('all')", "useState<Filter>('active')");
+        content = `<file op="update" path="/src/App.tsx">\n${updated}\n</file>\n<summary>默认显示未完成</summary>`;
+      } else {
+        throw new Error('未预期的模型请求阶段');
+      }
+      return new Response('data: ' + JSON.stringify({ choices: [{ delta: { content } }] }) + '\n\ndata: [DONE]\n\n');
+    });
+    await db.runs.update(id, { replay: undefined });
+    const text = '默认显示未完成';
+    await db.chatDrafts.put({ id: 'supplement-at-verify', projectId: pid, text });
+    const saved = await Promise.all([
+      orch.submitSupplement(pid, id, 'supplement-at-verify', text),
+      orch.submitSupplement(pid, id, 'supplement-at-verify', text),
+    ]);
+    const withdrawn = await orch.submitSupplement(pid, id, 'withdraw-at-verify', '排队时撤回这条');
+    await withdrawSupplement(pid, 'withdraw-at-verify');
+    const unsupported = await orch.submitSupplement(pid, id, 'outside-scope', '增加跨设备云同步');
+    const stale = await orch.submitSupplement(pid, v1.id, 'wrong-run', '目标已切换');
+    out.push(check('临近验收可补充，重复 ID 只入队一次，旧运行 ID 被拒绝', saved.every(Boolean) && withdrawn && !stale
+      && (await db.messages.get('supplement-at-verify'))?.supplementStatus === 'queued'
+      && (await db.messages.get('withdraw-at-verify'))?.supplementStatus === 'withdrawn'
+      && !(await db.chatDrafts.get(pid)), '两次重试同一 ID，撤回一次，旧 run 一次'));
+    releaseVerify.release();
+
+    const scope = await waitRun(pid, terminal, 60_000, 2);
+    await waitIdle();
+    const keep = scope.changeRequest?.options.find((option) => option.startsWith('继续原方案'));
+    const waiting = scope.status === 'awaiting_confirmation' && !!keep
+      && (await db.messages.get('outside-scope'))?.supplementStatus === 'applying';
+    if (!keep || !scope.changeRequestMessageId) throw new Error('范围变化未走方案确认');
+    await orch.resolveChangeRequest(id, keep, scope.changeRequestMessageId);
+    out.push(check('超出回放能力的补充等待确认，用户可退回草稿并继续原任务', unsupported && waiting
+      && scope.criteria?.find((c) => c.id === provisionalDefault.id)?.title === TODO_DEFAULT_ACTIVE.criterion.title
+      && (await db.messages.get('supplement-at-verify'))?.supplementStatus === 'applied'
+      && (await db.messages.get('outside-scope'))?.supplementStatus === 'returned'
+      && chatDraftText(await db.chatDrafts.get(pid)) === '增加跨设备云同步',
+    '用户选择继续原方案'));
+
+    const v2 = await waitRun(pid, terminal, 60_000, 2);
+    await waitIdle();
+    const records = await recordsOf(id);
+    const calls = await db.calls.where('runId').equals(id).toArray();
+    const mapped = await db.messages.get('supplement-at-verify');
+    const returned = await db.messages.get('outside-scope');
+    out.push(check('仅已应用的补充保存对应的验收 ID，替换沿用旧 ID', mapped?.runId === id
+      && mapped.revision === v2.planRevision && JSON.stringify(mapped.supplementCriterionIds) === '["AC-6"]'
+      && records.some((r) => r.criterionId === mapped.supplementCriterionIds?.[0] && r.verdict === 'pass')
+      && returned?.supplementCriterionIds === undefined, `对应 ${mapped?.supplementCriterionIds?.join(', ') || '缺失'}`));
+    out.push(check('旧验收作废，同一运行按新修订完整验收', v2.status === 'delivered' && v2.id === id
+      && v2.planRevision === old.planRevision + 1 && old.headSha !== v2.headSha
+      && records.every((r) => r.commitSha === v2.headSha && r.planRevision === v2.planRevision)
+      && calls.filter((c) => c.stage === 'supplement').length === 2,
+    `旧 ${short(old.headSha)}，新 ${short(v2.headSha)}，需求修订 ${old.planRevision} → ${v2.planRevision}`));
+    const inherited = JSON.parse((await ws.readTree('v1'))['/.atoms/acceptance.json']).criteria;
+    out.push(check('模型只返回新规则时，旧规则仍逐条原样执行', inherited.every((oldRule: typeof TODO_CRITERIA_V1[number]) => {
+      const criterion = v2.criteria?.find((c) => c.id === oldRule.id);
+      return JSON.stringify(criterion) === JSON.stringify({ ...oldRule, regression: true })
+        && records.some((r) => r.criterionId === oldRule.id && r.regression && r.verdict === (oldRule.required ? 'pass' : 'unverified'));
+    }) && records.some((r) => r.criterionId === 'AC-6' && r.verdict === 'pass')
+      && (await ws.readTree('v2'))['/src/App.tsx'].includes("useState<Filter>('active')"), records.map((r) => r.criterionId + '=' + r.verdict).join(', ')));
+  } finally {
+    releaseVerify.release();
+    def('fetch', networkGuard);
+    await saveLlmSettings(DEFAULT_SETTINGS);
+    bridge.runTests = runTests;
+    REPLAYS['todo-v2'].acceptance = baselineReplay;
+  }
+
+  const prior = (await orch.deliveredContext(pid))!;
+  const replacement = prior.criteria!.find((criterion) => criterion.id === 'AC-2')!;
+  const criterion = {
+    ...replacement,
+    title: '再次勾选可撤销完成，统计恢复为 0',
+    steps: [...replacement.steps.slice(0, -1), { action: 'click', target: 'testid:filter-all' },
+      { action: 'click', target: 'testid:todo-toggle' },
+      { action: 'expectText', target: 'testid:todo-stats', text: '已完成 0' }],
+  };
+  const ruleReplay = 'rule-confirmation-test';
+  REPLAYS[ruleReplay] = {
+    ...REPLAYS['todo-v2'],
+    acceptance: JSON.stringify({ criteria: [], replacements: [{ criterion, impact: '验证撤销完成后的统计' }] }),
+    engineer: `<file op="update" path="/src/App.tsx">\n${prior.files['/src/App.tsx'].replace('<h1>待办清单</h1>', '<h1>今天的待办清单</h1>')}\n</file>\n<summary>更新待办</summary>`,
+  };
+  try {
+    const draft = (await db.drafts.get(pid))!;
+    await db.drafts.put({ ...draft, revision: 4, status: 'draft', baseVersion: 2, replay: ruleReplay, runGoal: criterion.title });
+    const id = (await orch.confirmDraft(pid))!;
+    const proposal = await waitRun(pid, terminal, 60_000, 3);
+    await waitIdle();
+    const approval = proposal.changeRequest?.options.find((option) => option.startsWith('确认修改'));
+    const before = Boolean(approval && proposal.changeRequestMessageId
+      && proposal.changeRequest?.impact.includes(replacement.title) && proposal.changeRequest.impact.includes(criterion.title)
+      && await ws.resolve('main') === prior.sha
+      && await db.calls.where('runId').equals(id).filter((call) => call.stage === 'engineer').count() === 0);
+    if (!approval || !proposal.changeRequestMessageId) throw new Error('旧规则修改未等待确认');
+    await orch.resolveChangeRequest(id, approval, proposal.changeRequestMessageId);
+    const v3 = await waitRun(pid, terminal, 60_000, 3);
+    await waitIdle();
+    out.push(check('明确展示受影响的旧规则，确认后才生成并执行替代规则', before && v3.status === 'delivered'
+      && (await recordsOf(id)).some((r) => r.criterionId === 'AC-2' && r.title === criterion.title && r.verdict === 'pass'),
+    proposal.changeRequest?.impact || '缺少受影响规则'));
+  } finally {
+    delete REPLAYS[ruleReplay];
+  }
+
+  for (const cutoff of ['main', 'tag'] as const) {
+    const projectId = await orch.createExampleProject('todo');
+    useUI.getState().setProject(projectId);
+    const repo = new GitWorkspace(projectId);
+    const reached = deferred();
+    const release = deferred();
+    const original = GitWorkspace.prototype.fastForwardMain;
+    const tagOriginal = GitWorkspace.prototype.tag;
+    if (cutoff === 'main') {
+      GitWorkspace.prototype.fastForwardMain = async function (sha) {
+        reached.release();
+        await release.promise;
+        await original.call(this, sha);
+        await this.flush();
+        throw new Error('模拟在 main 已写入、tag 写入前中断');
+      };
+      // Exercise the manual-confirmation delivery entry point.
+      REPLAYS['manual-delivery-test'] = {
+        ...REPLAYS['todo-v1'],
+        acceptance: JSON.stringify({ criteria: TODO_CRITERIA_V1.map((c) => ({ ...c, required: true })) }),
+      };
+      await db.drafts.update(projectId, { replay: 'manual-delivery-test' });
+    } else {
+      GitWorkspace.prototype.tag = async function (name, sha) {
+        await tagOriginal.call(this, name, sha);
+        await this.flush();
+        reached.release();
+        await release.promise;
+        throw new Error('模拟在 tag 已写入、状态写入前中断');
+      };
+    }
+    try {
+      const id = (await orch.confirmDraft(projectId))!;
+      let manual: Promise<unknown> | undefined;
+      if (cutoff === 'main') {
+        const awaiting = await waitRun(projectId, terminal, 60_000);
+        if (awaiting.status !== 'awaiting_confirmation') throw new Error('未进入人工验收');
+        await waitIdle();
+        const stale = (await recordsOf(id)).find((r) => r.criterionId === 'AC-4')!;
+        const messageId = 'withdraw-at-manual';
+        const [accepted] = await Promise.all([
+          orch.submitSupplement(projectId, id, messageId, '人工验收时补充后撤回'),
+          withdrawSupplement(projectId, messageId),
+        ]);
+        const refreshed = await waitRun(projectId, terminal, 60_000);
+        await waitIdle();
+        await orch.confirmManual(id, stale.id, true, '不得采用旧确认');
+        const record = (await recordsOf(id)).filter((r) => r.criterionId === 'AC-4').at(-1)!;
+        out.push(check('人工验收时撤回补充后仍可复验，旧确认入口失效', accepted && record.id !== stale.id
+          && refreshed.status === 'awaiting_confirmation' && (await db.runs.get(id))?.status === 'awaiting_confirmation'
+          && (await db.messages.get(messageId))?.supplementStatus === 'withdrawn'
+          && record.verdict === 'unverified', '重新生成同 SHA 的验收记录，要求重新人工确认'));
+        manual = orch.confirmManual(id, record.id, true, '已检查候选').catch(() => undefined);
+      }
+      await Promise.race([reached.promise, sleep(35_000).then(() => { throw new Error('未到达交付检查点'); })]);
+      const text = '交付临界点的草稿';
+      const idForDraft = 'delivery-first-' + cutoff;
+      await editChatDraft({ projectId, id: idForDraft, text }, []);
+      const supplement = await orch.submitSupplement(projectId, id, idForDraft, text);
+      const cancelled = await orch.cancelRun(id);
+      out.push(check(`交付先到（${cutoff}）拒绝补充和取消，保留草稿`, !supplement && !cancelled
+        && chatDraftText(await db.chatDrafts.get(projectId)) === text && (await db.runs.get(id))?.status === 'delivering',
+      `run ${id} 正在交付`));
+      release.release();
+      await manual;
+      await waitIdle();
+      const before = await db.runs.get(id);
+      const tags = await repo.listTags();
+      const calls = await db.calls.where('runId').equals(id).count();
+      GitWorkspace.prototype.fastForwardMain = original;
+      GitWorkspace.prototype.tag = tagOriginal;
+      await orch.reconcileProject(projectId);
+      await orch.reconcileProject(projectId);
+      const repaired = await db.runs.get(id);
+      out.push(check(`对账恢复 ${cutoff} 中断且幂等`, before?.status === 'delivering' && !!before.reportSha
+        && (cutoff === 'tag' ? tags.includes('v1') : !tags.length)
+        && repaired?.status === 'delivered' && repaired.deliveredSha === before.reportSha
+        && await repo.resolve('main') === await repo.resolve('v1')
+        && await db.calls.where('runId').equals(id).count() === calls
+        && await db.runs.where('projectId').equals(projectId).count() === 1
+        && await db.messages.where('runId').equals(id).filter((m) => m.kind === 'summary').count() === 1,
+      `main=tag=${short(repaired?.deliveredSha)}，调用 ${calls} 次，交付消息一条`));
+    } finally {
+      release.release();
+      GitWorkspace.prototype.fastForwardMain = original;
+      GitWorkspace.prototype.tag = tagOriginal;
+      delete REPLAYS['manual-delivery-test'];
+    }
+  }
+  out.push(check('回放全程没有模型请求', unexpectedModelCalls === 0, `调用次数 ${unexpectedModelCalls}`));
+  results.steering = out;
+}
+
 const mode = process.argv[2] || 'all';
 let crashed = false;
 try {
   if (mode === 'dsl') await dsl();
   if (mode === 'v2') await v2();
   if (mode === 'v3') await v3();
+  if (mode === 'steering') await steering();
   if (mode === 'p2' || mode === 'all') await p2();
   if (mode === 's2' || mode === 'all') await s2();
   if (mode === 's1' || mode === 's13' || mode === 'all') {

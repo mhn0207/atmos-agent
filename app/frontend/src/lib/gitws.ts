@@ -93,6 +93,7 @@ export class GitWorkspace {
   }
 
   async resolve(ref: string) { return git.resolveRef({ fs: this.fs, dir: DIR, ref }); }
+  async flush() { await this.pfs.flush(); }
 
   async setBranch(branch: string, sha: string) {
     await git.writeRef({ fs: this.fs, dir: DIR, ref: `refs/heads/${branch}`, value: sha, force: true });

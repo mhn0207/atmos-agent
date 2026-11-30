@@ -77,10 +77,13 @@ async function* readSse(res: Response, signal?: AbortSignal): AsyncGenerator<str
   if (!reader) throw new LlmError('network', '响应体不可读');
   const dec = new TextDecoder();
   let buf = '';
+  const cancel = () => { void reader.cancel().catch(() => undefined); };
+  signal?.addEventListener('abort', cancel, { once: true });
   try {
     while (true) {
       if (signal?.aborted) throw new LlmError('aborted', '已取消');
       const { done, value } = await reader.read();
+      if (signal?.aborted) throw new LlmError('aborted', '已取消');
       if (done) break;
       buf += dec.decode(value, { stream: true });
       const lines = buf.split('\n');
@@ -92,6 +95,7 @@ async function* readSse(res: Response, signal?: AbortSignal): AsyncGenerator<str
     }
     if (buf.trim().startsWith('data:')) yield buf.trim().slice(5).trim();
   } finally {
+    signal?.removeEventListener('abort', cancel);
     reader.releaseLock();
   }
 }
@@ -100,13 +104,15 @@ async function callBuiltin(messages: ChatMsg[], model: string, maxTokens: number
   const started = performance.now();
   let res: Response;
   try {
-    res = (await client.apiCall.invoke({
-      url: `/api/v1/llm/${route}`,
+    // The demo proxy is anonymous. The SDK's browser stream does not forward an abort signal.
+    res = await fetch(`/api/v1/llm/${route}`, {
       method: 'POST',
-      data: { messages, model, max_tokens: maxTokens },
-      options: { responseType: 'stream' },
-    })) as unknown as Response;
+      headers: { 'Content-Type': 'application/json', 'App-Host': window.location.origin },
+      body: JSON.stringify({ messages, model, max_tokens: maxTokens }),
+      signal: h.signal,
+    });
   } catch (e) {
+    if (h.signal?.aborted) throw new LlmError('aborted', '已取消');
     throw new LlmError('network', `无法连接模型代理：${(e as Error).message}`);
   }
   if (!res.ok) {
@@ -218,6 +224,7 @@ export async function callLlm(settings: LlmSettings, messages: ChatMsg[], maxTok
 export async function callWithRetry(settings: LlmSettings, messages: ChatMsg[], maxTokens: number, h: StreamHandlers & { onRetry?: (n: number, e: LlmError) => void } = {}) {
   let attempt = 0;
   for (;;) {
+    if (h.signal?.aborted) throw new LlmError('aborted', '已取消');
     try {
       return await callLlm(settings, messages, maxTokens, h);
     } catch (e) {

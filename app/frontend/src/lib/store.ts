@@ -37,6 +37,7 @@ interface UIState {
   setProject: (id: string | null) => void;
   setWritable: (w: boolean) => void;
   showPreview: (p: PreviewState) => void;
+  clearPreview: () => void;
   setRightTab: (t: RightTab) => void;
   streamStart: (s: Omit<LiveStream, 'text' | 'reasoning'>) => void;
   streamAppend: (delta: string) => void;
@@ -65,6 +66,7 @@ export const useUI = create<UIState>((set) => ({
   setProject: (id) => set({ projectId: id, preview: null, viewFiles: {}, viewLabel: '', selectedFile: null, stream: null, diffPair: null }),
   setWritable: (w) => set({ writable: w }),
   showPreview: (p) => set({ preview: p, viewFiles: p.files, viewLabel: p.label }),
+  clearPreview: () => set({ preview: null, viewFiles: {}, viewLabel: '', selectedFile: null }),
   setRightTab: (t) => set({ rightTab: t }),
   streamStart: (s) => set({ stream: { ...s, text: '', reasoning: '' } }),
   streamAppend: (d) => set((st) => (st.stream ? { stream: { ...st.stream, text: st.stream.text + d } } : {})),

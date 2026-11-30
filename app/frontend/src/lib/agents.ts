@@ -51,7 +51,8 @@ export const CriterionSchema = z.object({
   testids: z.array(z.string()).default([]),
 });
 export type Criterion = z.infer<typeof CriterionSchema>;
-export const AcceptanceSchema = z.object({ criteria: z.array(CriterionSchema).min(1) });
+export const RuleReplacementSchema = z.object({ criterion: CriterionSchema, impact: z.string().min(1) });
+export const AcceptanceSchema = z.object({ criteria: z.array(CriterionSchema), replacements: z.array(RuleReplacementSchema).default([]) });
 
 export const ArchSchema = z.object({
   feasible: z.boolean(),
@@ -126,7 +127,7 @@ export function acceptancePrompt(plan: PlanSpec, prior: Criterion[] | null, goal
 - 每条测试开始前，进行中的网络请求会被中止。
 - 无法自动断言的写 method=manual、steps=[]、manualHow 说明人工如何确认；手动项默认 required=false。
 - id 形如 AC-1、AC-2。数量 3-7 条。
-${prior ? `\n这是增量版本。目标：${goal}\n已交付版本的标准如下，必须原样保留为回归标准（regression=true，id 与 steps 不变，除非新目标明确改变了该行为）：\n${JSON.stringify(prior)}\n新增标准 id 从 AC-${prior.length + 1} 开始，regression=false。` : ''}
+${prior ? `\n这是增量版本。目标：${goal}\n系统会原样继承旧标准。criteria 只输出新增规则，使用未占用的 ID。若新目标明确改变旧行为，另外输出 replacements=[{"criterion":完整新规则但使用旧ID,"impact":"旧行为如何变化"}]，等待用户确认。旧规则：\n${JSON.stringify(prior)}` : ''}
 
 已确认方案：
 ${JSON.stringify(plan)}

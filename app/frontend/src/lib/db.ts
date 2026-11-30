@@ -3,7 +3,7 @@ import type { LlmSettings, Usage } from './llm';
 import type { FileMap } from './gitws';
 import type { ArchSpec, Criterion, PlanSpec } from './agents';
 
-export type RunStatus = 'running' | 'awaiting_confirmation' | 'awaiting_preview' | 'needs_fix' | 'delivered' | 'failed' | 'cancelled' | 'interrupted' | 'orphan';
+export type RunStatus = 'running' | 'awaiting_confirmation' | 'awaiting_preview' | 'needs_fix' | 'delivering' | 'stopping' | 'delivered' | 'failed' | 'cancelled' | 'interrupted' | 'orphan';
 export type Stage = 'acceptance' | 'architect' | 'engineer' | 'verify' | 'fix' | 'deliver';
 
 export const STATUS_LABEL: Record<RunStatus, string> = {
@@ -11,6 +11,8 @@ export const STATUS_LABEL: Record<RunStatus, string> = {
   awaiting_confirmation: '等待确认',
   awaiting_preview: '等待预览',
   needs_fix: '待修复',
+  delivering: '正在交付',
+  stopping: '正在停止',
   delivered: '已交付',
   failed: '失败',
   cancelled: '已取消',
@@ -34,11 +36,13 @@ export interface Project {
   currentVersion: number; // 0 = 暂无可用版本
   mode: 'ideation' | 'fast';
   example?: string;
+  guidedReplay?: boolean;
   mainNote?: string;
   scopedPreviewStorage?: boolean;
 }
 
 export interface ChatOption { label: string; impact?: string }
+export type SupplementStatus = 'queued' | 'applying' | 'applied' | 'withdrawn' | 'returned';
 export interface ChatMessage {
   id: string;
   projectId: string;
@@ -50,8 +54,13 @@ export interface ChatMessage {
   raw?: string;
   runId?: string;
   revision?: number;
+  supplementStatus?: SupplementStatus;
+  supplementCriterionIds?: string[];
+  supplementMessageId?: string;
   createdAt: number;
 }
+
+export interface ChatDraft { projectId: string; id: string; text: string; returned?: { id: string; text: string }[] }
 
 export interface Draft {
   projectId: string;
@@ -90,6 +99,11 @@ export interface CallRecord {
 export interface Checkpoint { stage: Stage; at: number; note: string }
 
 export interface ChangeRequest { reason: string; impact: string; options: string[] }
+export interface SupplementProposal {
+  messageIds: string[];
+  criteria: Criterion[];
+  criterionIds?: string[];
+}
 
 export interface Run {
   id: string;
@@ -108,6 +122,8 @@ export interface Run {
   criteria?: Criterion[];
   arch?: ArchSpec;
   changeRequest?: ChangeRequest | null;
+  changeRequestMessageId?: string;
+  supplementProposal?: SupplementProposal;
   checkpoints: Checkpoint[];
   candidateSha?: string;
   headSha?: string;
@@ -116,9 +132,13 @@ export interface Run {
   previewSessionId?: string;
   replay?: string;
   source?: 'code-edit' | 'visual-edit';
+  replayPaused?: boolean;
   codeEdits?: FileMap;
   selectionId?: string;
   lastVerifiedSha?: string;
+  lastVerifiedRevision?: number;
+  verificationEpoch?: number;
+  generationRevision?: number;
   lastEvidence?: string;
   fixInProgress?: boolean;
   reportSha?: string;
@@ -134,6 +154,8 @@ export interface AcceptanceRecord {
   runId: string;
   projectId: string;
   commitSha: string;
+  planRevision?: number;
+  verificationEpoch?: number;
   round: number;
   criterionId: string;
   title: string;
@@ -162,6 +184,7 @@ class AtomsDB extends Dexie {
   projects!: Table<Project, string>;
   messages!: Table<ChatMessage, string>;
   drafts!: Table<Draft, string>;
+  chatDrafts!: Table<ChatDraft, string>;
   runs!: Table<Run, string>;
   calls!: Table<CallRecord, string>;
   records!: Table<AcceptanceRecord, string>;
@@ -179,6 +202,7 @@ class AtomsDB extends Dexie {
       events: 'id, projectId, runId, at',
       settings: 'key',
     });
+    this.version(2).stores({ chatDrafts: 'projectId', messages: 'id, projectId, createdAt, runId' });
   }
 }
 

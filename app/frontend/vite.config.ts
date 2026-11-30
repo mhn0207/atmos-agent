@@ -1,5 +1,5 @@
 import { hmrGatePlugin } from './plugins/vendor/hmr-gate-1.8.2.mjs';
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react-swc';
 import fs from 'node:fs';
 import path from 'path';
@@ -17,7 +17,7 @@ process.env.VITE_APP_TITLE ??= process.env.OVERVIEW_TITLE ?? 'shadcnui';
 process.env.VITE_APP_DESCRIPTION ??= process.env.OVERVIEW_DESCRIPTION ?? 'Atoms Generated Project';
 process.env.VITE_APP_LOGO_URL ??= process.env.OVERVIEW_LOGO_URL ?? 'https://public-frontend-cos.metadl.com/mgx/img/favicon_atoms.ico';
 
-function ensureBuildOutDir() {
+function ensureBuildOutDir(): Plugin {
   let outDir = path.resolve(__dirname, 'dist');
 
   return {

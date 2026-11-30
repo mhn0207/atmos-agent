@@ -1,7 +1,7 @@
 /**
  * 无头自测台：真实的编排器 / Git(LightningFS) / Dexie / ChangeSet / runner / bridge 代码 +
  * 在 esbuild + jsdom 预览替身中执行；s1/s13 使用真实模型代理，v3 使用流式模型替身。
- * 用法：node --import fake-indexeddb/auto e2e/.out/run.mjs <p2|s2|s1|s13|dsl|v2|v3|steering|all>
+ * 用法：node --import fake-indexeddb/auto e2e/.out/run.mjs <p2|s2|s1|s13|dsl|v2|v3|steering|verify-timeout|all>
  */
 import 'fake-indexeddb/auto';
 import fs from 'node:fs';
@@ -840,6 +840,47 @@ async function steering() {
   results.steering = out;
 }
 
+async function verifyTimeout() {
+  const checks = [];
+  const original = bridge.runTests.bind(bridge);
+  let calls = 0;
+  let timeouts = 2;
+  bridge.runTests = async (...args) => ++calls <= timeouts ? null : original(...args);
+  try {
+    const pid = await orch.createExampleProject('todo');
+    useUI.getState().setProject(pid);
+    await orch.confirmDraft(pid);
+    const v1 = await waitRun(pid, terminal, 60_000, 1);
+    await waitIdle();
+    checks.push(check('两次超时后允许最后一次验收成功', v1.status === 'delivered'
+      && v1.verifyRetries === undefined && calls === 3, `执行 ${calls} 次，状态 ${v1.status}`));
+    if (v1.status !== 'delivered') {
+      results['verify-timeout'] = checks;
+      return;
+    }
+
+    calls = 0;
+    timeouts = 3;
+    await orch.startExampleFollowUp(pid, 'todo-v2');
+    await orch.confirmDraft(pid);
+    const v2 = await waitRun(pid, terminal, 60_000, 2);
+    await waitIdle();
+    const events = await db.events.where('runId').equals(v2.id).sortBy('at');
+    const retries = events.filter((event) => event.text.includes('重新加载预览重试验收'));
+    checks.push(check('三次超时后停止，不消耗代码修复预算', v2.status === 'failed'
+      && v2.error?.includes('连续 3 次') && calls === 3 && v2.fixRound === 0
+      && retries.length === 2 && retries[0].text.includes('第 1/2 次') && retries[1].text.includes('第 2/2 次'),
+    `执行 ${calls} 次，重试日志 ${retries.length} 条，修复 ${v2.fixRound} 轮，状态 ${v2.status}`));
+    const ws = new GitWorkspace(pid);
+    checks.push(check('耗尽重试后保留失败分支和已交付版本', !!v2.failedBranch
+      && (await ws.listBranches()).includes(v2.failedBranch) && await ws.resolve('main') === v1.deliveredSha
+      && (await ws.listTags()).join(',') === 'v1', `main=${short(await ws.resolve('main'))}`));
+    results['verify-timeout'] = checks;
+  } finally {
+    bridge.runTests = original;
+  }
+}
+
 const mode = process.argv[2] || 'all';
 let crashed = false;
 try {
@@ -847,6 +888,7 @@ try {
   if (mode === 'v2') await v2();
   if (mode === 'v3') await v3();
   if (mode === 'steering') await steering();
+  if (mode === 'verify-timeout') await verifyTimeout();
   if (mode === 'p2' || mode === 'all') await p2();
   if (mode === 's2' || mode === 'all') await s2();
   if (mode === 's1' || mode === 's13' || mode === 'all') {

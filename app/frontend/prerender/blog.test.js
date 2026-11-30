@@ -11,6 +11,7 @@ import os from 'node:os';
 import { parse } from 'node-html-parser';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+const directoryLinkType = process.platform === 'win32' ? 'junction' : 'dir';
 const siteTitle = 'A & <site> "quoted" \'apostrophe\' literal &amp; </title><script id="site-probe">throw 1</script>';
 const expectedIndexTitle = 'Blog | A & <site> "quoted" \'apostrophe\' literal &amp; </title><script id="site-probe">throw 1</script>';
 const expectedIndexDescription =
@@ -335,7 +336,7 @@ test('real Markdown blank Twitter text falls back without changing other SEO ove
       await fs.copyFile(path.join(root, 'prerender', name), path.join(frontend, 'prerender', name));
     }
     await fs.writeFile(path.join(frontend, 'package.json'), '{"type":"module"}');
-    await fs.symlink(path.join(root, 'node_modules'), path.join(frontend, 'node_modules'), 'dir');
+    await fs.symlink(path.join(root, 'node_modules'), path.join(frontend, 'node_modules'), directoryLinkType);
     const contentDir = path.join(frontend, 'seo/content');
     await fs.mkdir(contentDir, { recursive: true });
     for (const fixture of cases) {
@@ -407,15 +408,16 @@ test('production build finalizes metadata before static hosting', async () => {
     const expectedDescription = process.env.VITE_APP_DESCRIPTION;
     await fs.cp(root, frontend, { recursive: true,
       filter: (source) => !['node_modules', 'dist'].includes(path.basename(source)) });
-    await fs.symlink(path.join(root, 'node_modules'), path.join(frontend, 'node_modules'), 'dir');
+    await fs.symlink(path.join(root, 'node_modules'), path.join(frontend, 'node_modules'), directoryLinkType);
     const indexPath = path.join(frontend, 'index.html');
     const indexSource = await fs.readFile(indexPath, 'utf8');
-    await fs.writeFile(indexPath, indexSource.replace('Atoms Generated Project', '%VITE_APP_TITLE%'));
+    const defaultDescription = parse(indexSource).querySelector('meta[name="description"]').getAttribute('content');
+    await fs.writeFile(indexPath, indexSource.replace(/(<title\b[^>]*>)[^<]*(<\/title>)/i, '$1%VITE_APP_TITLE%$2'));
     await fs.mkdir(path.join(frontend, 'seo/content'), { recursive: true });
     await fs.writeFile(path.join(frontend, 'seo/content/no-description.md'), '---\ntitle: No Description\n---\n');
     const routesPath = path.join(frontend, 'prerender/blog-routes.js');
     await fs.writeFile(routesPath, (await fs.readFile(routesPath, 'utf8'))
-      .replace("new Set(['/blog/'])", "new Set(['/blog/', '/docs/x/', '/docs/same/'])"));
+      .replace('return Array.from(routes).sort();', "routes.add('/docs/x/');\n  routes.add('/docs/same/');\n  return Array.from(routes).sort();"));
     const rendererPath = path.join(frontend, 'prerender/blog.js');
     await fs.writeFile(rendererPath, (await fs.readFile(rendererPath, 'utf8'))
       .replace('export async function prerender({ url }) {', `export async function prerender({ url }) {
@@ -439,12 +441,12 @@ test('production build finalizes metadata before static hosting', async () => {
         const metas = head.querySelectorAll(`meta${selector}`);
         assert.equal(metas.length, 1, `${name}: ${selector}`);
         const derivedTitle = name === 'index.html' && ['[property="og:title"]', '[name="twitter:title"]'].includes(selector);
-        const emptyArticle = name === 'no-description/index.html'
+        const emptyArticle = name === path.join('no-description', 'index.html')
           && ['[name="description"]', '[name="twitter:description"]'].includes(selector);
         const key = selector.includes('twitter:description') ? 'twitter:description' : 'description';
         assert.equal(metas[0].getAttribute('data-mgx-overview'), emptyArticle ? key
           : derivedTitle ? (selector.includes('og:title') ? 'og:title' : 'twitter:title') : undefined);
-        if (emptyArticle) assert.equal(metas[0].getAttribute('content'), 'Atoms Generated Project');
+        if (emptyArticle) assert.equal(metas[0].getAttribute('content'), defaultDescription);
       }
       assert.equal(document.querySelector('#site-probe'), null);
       assert.equal(document.querySelector('#nested-env-probe'), null);

@@ -31,6 +31,7 @@ class ProtocolError extends Error {
 const controllers = new Map<string, AbortController>();
 const candidateWrites = new Map<string, Promise<string>>();
 const stopping = new Set<string>();
+const MAX_VERIFY_RETRIES = 2;
 export const isRunActive = (runId: string) => controllers.has(runId);
 let writingWorkspace = false;
 
@@ -665,18 +666,18 @@ async function driveRun(runId: string) {
         }
         continue;
       }
+      if ((run.verifyRetries ?? 0) > MAX_VERIFY_RETRIES) {
+        if (await failRun(run, `DOM 断言连续 ${MAX_VERIFY_RETRIES + 1} 次未能在 120 秒内回传结果（预览 iframe 无响应），请检查生成应用是否有死循环或无限渲染`)) return;
+        continue;
+      }
       const result = await stageVerify(run, signal);
       run = await activeRun(run);
       if (result.result === 'stale') continue;
       if (result.result === 'retry') {
-        // 断言整轮超时：重载预览再验一次，不消耗修复预算。连续 2 次仍超时则判失败。
-        const tries = (run.verifyRetries ?? 0) + 1;
-        if (tries > 2) {
-          if (await failRun(run, 'DOM 断言连续 3 次未能在 120 秒内回传结果（预览 iframe 无响应），请检查生成应用是否有死循环或无限渲染')) return;
-          continue;
+        const tries = run.verifyRetries ?? 0;
+        if (tries <= MAX_VERIFY_RETRIES) {
+          await addRunEvent(run, { type: 'retry', agent: '测试', text: `重新加载预览重试验收（第 ${tries}/${MAX_VERIFY_RETRIES} 次），不消耗修复预算` });
         }
-        await updateActiveRun(run, { verifyRetries: tries, lastVerifiedSha: undefined });
-        await addRunEvent(run, { type: 'retry', agent: '测试', text: `重新加载预览重试验收（第 ${tries}/2 次），不消耗修复预算` });
         continue;
       }
       if (result.result === 'pass') {
@@ -1175,7 +1176,7 @@ async function stageVerify(run: Run, signal: AbortSignal): Promise<VerifyOutcome
       const results = await bridge.runTests(tag, autoCriteria.map((c) => ({ criterionId: c.id, steps: c.steps as any })), 120000);
       ensureActive(signal);
       if (!results) {
-        await addRunEvent(run, { type: 'retry', agent: '测试', text: 'DOM 断言在 120 秒内没有回传结果（预览 iframe 可能卡死）。本轮按未验证处理，重新加载预览后再试一次。' });
+        await addRunEvent(run, { type: 'verify', agent: '测试', text: 'DOM 断言在 120 秒内没有回传结果（预览 iframe 可能卡死）。本轮按未验证处理。' });
       }
       for (const c of autoCriteria) {
         const r = results?.find((x) => x.criterionId === c.id);
@@ -1194,25 +1195,30 @@ async function stageVerify(run: Run, signal: AbortSignal): Promise<VerifyOutcome
     const p = prevManual.find((m) => m.criterionId === c.id && m.verdict !== 'unverified');
     rec({ criterionId: c.id, title: c.title, method: 'manual', required: c.required, regression: c.regression, action: c.manualHow || '人工检查', observed: p ? p.observed : '等待人工确认', verdict: p ? p.verdict : 'unverified' });
   }
+  const failed = recs.filter((r) => r.verdict === 'fail');
+  const unverifiedAuto = recs.some((r) => r.method !== 'manual' && r.verdict === 'unverified');
+  // Count a timeout in the same transaction as its records so a resume keeps the retry limit.
+  const retryPreview = failed.length === 0 && unverifiedAuto;
   const recorded = await db.transaction('rw', [db.runs, db.records, db.messages], async () => {
     const current = await activeRun(run);
     if (current.headSha !== sha || current.verificationEpoch !== run.verificationEpoch || (await pendingSupplements(run.id)).length) return false;
     await db.records.bulkAdd(recs);
-    await patchRun(run.id, { lastVerifiedSha: sha, lastVerifiedRevision: run.planRevision, verifyRetries: undefined });
+    await patchRun(run.id, {
+      lastVerifiedSha: retryPreview ? undefined : sha,
+      lastVerifiedRevision: retryPreview ? undefined : run.planRevision,
+      verifyRetries: retryPreview ? (current.verifyRetries ?? 0) + 1 : undefined,
+    });
     return true;
   });
   if (!recorded) return { result: 'stale', evidence: '' };
 
-  const failed = recs.filter((r) => r.verdict === 'fail');
-  const unverifiedAuto = recs.filter((r) => r.method !== 'manual' && r.verdict === 'unverified');
-  const autoPass = failed.length === 0 && recs.filter((r) => r.method !== 'manual').every((r) => r.verdict === 'pass');
   const passCount = recs.filter((r) => r.verdict === 'pass').length;
   await addRunEvent(run, { type: 'verify', agent: '测试', text: `验收 ${short(sha)}：通过 ${passCount}，失败 ${failed.length}，未验证 ${recs.length - passCount - failed.length}` });
   // 断言整轮超时（iframe 卡死）属于环境问题：不判失败、不消耗修复预算，交给编排器重载预览重试。
-  if (!autoPass && !failed.length && unverifiedAuto.length) {
+  if (retryPreview) {
     return { result: 'retry', evidence: '' };
   }
-  if (!autoPass) {
+  if (failed.length) {
     const evidence = failed.map((r) => `[${r.criterionId}] ${r.title}（${r.method}）\n动作：${r.action}\n观察：${r.observed}`).join('\n\n');
     return { result: 'fail', evidence };
   }

@@ -4,6 +4,7 @@ import { performance } from 'node:perf_hooks';
 import { chromium, expect } from '@playwright/test';
 
 const browser = await chromium.launch({ channel: process.env.E2E_CHROME_CHANNEL || 'chrome' });
+const origin = new URL(process.env.E2E_ORIGIN || 'http://127.0.0.1:4173');
 const wait = { timeout: 120_000 };
 const seconds = (started) => Number(((performance.now() - started) / 1000).toFixed(1));
 
@@ -25,6 +26,11 @@ async function visitGuide(action) {
   const started = performance.now();
   const context = await browser.newContext({ viewport: { width: 1500, height: 900 } });
   let networkModelRequests = 0;
+  let networkAuthRequests = 0;
+  context.on('request', (request) => {
+    const url = new URL(request.url());
+    if (url.origin === origin.origin && url.pathname.startsWith('/api/v1/auth/')) networkAuthRequests++;
+  });
   await context.route(/\/api\/v1\/llm\/(?:chat|app-chat)/, (route) => {
     networkModelRequests++;
     return route.abort();
@@ -35,7 +41,7 @@ async function visitGuide(action) {
     const preview = page.frameLocator('iframe[title="Sandpack Preview"]');
     const controls = page.getByTestId('guided-replay-controls');
     const status = (text) => page.getByTestId('supplement-status').filter({ hasText: text });
-    await page.goto(process.env.E2E_ORIGIN || 'http://127.0.0.1:4173');
+    await page.goto(origin.href);
     await page.getByTestId('open-guided-replay').click();
     await page.getByTestId('confirm-plan').click();
     await expect(page.getByText('当前 v1', { exact: true })).toBeVisible(wait);
@@ -118,7 +124,8 @@ async function visitGuide(action) {
       assert.equal(refreshed.run.id, queued.run.id);
     }
     assert.equal(networkModelRequests, 0);
-    return { action, initialSeconds, totalSeconds: seconds(started), networkModelRequests };
+    assert.equal(networkAuthRequests, 0);
+    return { action, initialSeconds, totalSeconds: seconds(started), networkModelRequests, networkAuthRequests };
   } finally {
     await context.close();
   }

@@ -21,7 +21,7 @@ const AppRoutes = () => (
     <Route path="/auth/callback" element={<AuthCallback />} />
     <Route path="/auth/error" element={<AuthError />} />
     {/* MODULE_ROUTES_START */}
-    <Route path='/profile' element={<HomePage />} />
+    <Route path='/profile' element={<AuthProvider><HomePage /></AuthProvider>} />
     <Route path='/logout-callback' element={<LogoutCallbackPage />} />
     {/* MODULE_ROUTES_END */}
   </Routes>
@@ -29,17 +29,12 @@ const AppRoutes = () => (
 
 const App = () => (
   <QueryClientProvider client={queryClient}>
-    {/* MODULE_PROVIDERS_START */}
-    <AuthProvider>
-    {/* MODULE_PROVIDERS_END */}
     <TooltipProvider>
       <Toaster />
       <BrowserRouter>
         <AppRoutes />
       </BrowserRouter>
     </TooltipProvider>
-    </AuthProvider>
-    {/* MODULE_PROVIDERS_CLOSE */}
   </QueryClientProvider>
 );
 

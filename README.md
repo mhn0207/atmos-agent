@@ -2,6 +2,8 @@
 
 浏览器内的多 Agent 应用生成平台。用户先和产品 Agent 多轮构思，生成可编辑的方案卡；确认后依次经过验收标准、架构设计、多文件流式生成、浏览器内 Git 提交、Sandpack 预览和逐条自动验收，失败时最多自愈 3 轮，通过后打 tag 交付。无需注册。
 
+本次变更、验收结果和下一阶段优先级见 [本次交付说明](docs/delivery-notes.md)。
+
 ## 本地启动与评委体验
 
 内置待办示例无需账号、模型 Key 或后端。请使用 Chromium 并保持联网，预览通过 Sandpack 加载。启动命令在 Windows PowerShell 和其他常用终端均可运行。验证环境为 Node.js 24.22.3 和 pnpm 11。
@@ -43,6 +45,7 @@ pnpm run dev --host 127.0.0.1 --port 4179 --strictPort
 - 代码保存在每个项目独立的 LightningFS 仓库（IndexedDB `atoms-<projectId>`），方案、验收标准、架构和验收报告随 commit 存放在 `.atoms/` 目录。
 - 新项目的应用预览数据按项目隔离，并随当前已交付版本延续。候选验收、历史版本和失败分支使用临时存储。已有项目的当前预览仍读取原有的数据位置。
 - 服务端只记录匿名额度计数（`llm_quotas` 表，按 IP 和日期统计），不保存对话内容。
+- Demo 无需登录，模型调用走带限额的 `/api/v1/llm` 接口。额度只由服务端更新。
 
 ## 版本与 Git 规则
 - 每次生成从 main 拉出 `candidate/vN/<runId>` 分支；验收通过后 main 快进合并并打 tag `vN`；失败时分支改名为 `failed/vN/<runId>`，main 保持不变。
@@ -97,7 +100,7 @@ pnpm exec esbuild e2e/run.ts --bundle --platform=node --format=esm --packages=ex
 node --import fake-indexeddb/auto e2e/.out/run.mjs v2
 ```
 
-其他场景可将 `v2` 替换为 `v3`、`p2`、`s2`、`dsl`、`steering`、`s1` 或 `s13`。可设置 `E2E_RESULTS_DIR` 将结果写到自选目录。运行 `steering` 可复测途中补充、旧规则继承、方案确认和交付中断对账，无需模型 Key。
+其他场景可将 `v2` 替换为 `v3`、`p2`、`s2`、`dsl`、`steering`、`verify-timeout`、`s1` 或 `s13`。可设置 `E2E_RESULTS_DIR` 将结果写到自选目录。运行 `steering` 可复测途中补充、旧规则继承、方案确认和交付中断对账。运行 `verify-timeout` 可复测验收超时重试和失败分支保留。这两组检查均无需模型 Key。
 
 用 Chrome 和实际 Sandpack 预览验证聊天操作、刷新和版本数据时，在 `app/frontend` 启动 `pnpm exec vite --host 127.0.0.1 --port 4173 --strictPort`，再运行 `node e2e/steering-browser.mjs`。测试会拦截模型网络请求，并在取消场景使用可控的迟到响应。
 
